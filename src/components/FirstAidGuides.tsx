@@ -338,16 +338,22 @@ export function FirstAidGuides() {
 
         <div className="flex flex-wrap gap-3 w-full md:w-auto">
           <a
-            href="tel:911"
+            href="tel:112"
             className="flex-1 md:flex-initial inline-flex items-center justify-center gap-2 px-5 py-3 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-xs font-semibold shadow-sm transition-all"
           >
-            Dial 911 (US)
+            Dial 112 (IN/EU)
           </a>
           <a
-            href="tel:112"
+            href="tel:108"
+            className="flex-1 md:flex-initial inline-flex items-center justify-center gap-2 px-5 py-3 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-semibold shadow-sm transition-all"
+          >
+            Dial 108 (Ambulance IN)
+          </a>
+          <a
+            href="tel:911"
             className="flex-1 md:flex-initial inline-flex items-center justify-center gap-2 px-5 py-3 bg-slate-800 hover:bg-slate-700 text-white border border-slate-700 rounded-xl text-xs font-semibold shadow-sm transition-all"
           >
-            Dial 112 (EU/Global)
+            Dial 911 (US)
           </a>
         </div>
       </div>

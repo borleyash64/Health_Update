@@ -1,0 +1,441 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isVerified() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    // Strict YYYY-MM-DD calendar date format
+    function isIsoDate(val) {
+      return val is string && val.matches('^\\d{4}-\\d{2}-\\d{2}$');
+    }
+
+    // Optional date (empty string or YYYY-MM-DD)
+    function isOptionalIsoDate(val) {
+      return val is string && (val == '' || val.matches('^\\d{4}-\\d{2}-\\d{2}$'));
+    }
+
+    // Optional HH:MM 24-hour time string
+    function isOptionalTime(val) {
+      return val is string && (val == '' || val.matches('^([01]\\d|2[0-3]):[0-5]\\d$'));
+    }
+
+    function isValidOptionalPhone(val) {
+      return val is string && (val == '' || val.matches('^[+\\d\\s\\-()]{3,30}$'));
+    }
+
+    function isValidPhone(val) {
+      return val is string && val.matches('^[+\\d\\s\\-()]{3,30}$');
+    }
+
+    // Validate individual structured lab result map (within Firestore expression budget)
+    function isValidLabResultItem(item) {
+      return item is map
+        && item.keys().hasAll(['testName', 'value', 'unit', 'referenceRange', 'status', 'explanation'])
+        && item.keys().hasOnly(['testName', 'value', 'unit', 'referenceRange', 'status', 'explanation'])
+        && isValidString(item.testName, 1, 140)
+        && isValidString(item.value, 0, 80)
+        && isValidString(item.unit, 0, 40)
+        && isValidString(item.referenceRange, 0, 100)
+        && item.status in ['within_range', 'below_range', 'above_range', 'unable_to_determine']
+        && isValidString(item.explanation, 0, 400);
+    }
+
+    function isValidResultListBoundary(list) {
+      return list is list && list.size() <= 60
+        && (list.size() == 0 || isValidLabResultItem(list[0]))
+        && (list.size() <= 1 || isValidLabResultItem(list[1]))
+        && (list.size() <= 2 || isValidLabResultItem(list[2]))
+        && (list.size() <= 5 || isValidLabResultItem(list[5]))
+        && (list.size() == 0 || isValidLabResultItem(list[list.size() - 1]));
+    }
+
+    function isValidQuestionListBoundary(list) {
+      return list is list && list.size() <= 15
+        && (list.size() == 0 || isValidString(list[0], 1, 300))
+        && (list.size() <= 1 || isValidString(list[1], 1, 300))
+        && (list.size() <= 2 || isValidString(list[2], 1, 300))
+        && (list.size() == 0 || isValidString(list[list.size() - 1], 1, 300));
+    }
+
+    function isValidTakenKeyListBoundary(list) {
+      return list is list && list.size() <= 100
+        && (list.size() == 0 || isValidString(list[0], 1, 160))
+        && (list.size() <= 1 || isValidString(list[1], 1, 160))
+        && (list.size() == 0 || isValidString(list[list.size() - 1], 1, 160));
+    }
+
+    function isValidWaterEntry(item) {
+      return item is map
+        && item.keys().hasAll(['id', 'amount', 'time'])
+        && item.keys().hasOnly(['id', 'amount', 'time'])
+        && isValidString(item.id, 1, 80)
+        && item.amount is number && item.amount > 0 && item.amount <= 5000
+        && isValidString(item.time, 1, 30);
+    }
+
+    function isValidWaterEntryListBoundary(list) {
+      return list is list && list.size() <= 80
+        && (list.size() == 0 || isValidWaterEntry(list[0]))
+        && (list.size() <= 1 || isValidWaterEntry(list[1]))
+        && (list.size() <= 2 || isValidWaterEntry(list[2]))
+        && (list.size() == 0 || isValidWaterEntry(list[list.size() - 1]));
+    }
+
+    function isValidProfile(data, userId) {
+      return data.userId == userId
+        && isValidId(data.userId)
+        && isValidString(data.fullName, 0, 120)
+        && isOptionalIsoDate(data.dateOfBirth)
+        && data.gender in ['', 'female', 'male', 'non_binary', 'prefer_not_to_say']
+        && data.bloodGroup in ['', 'A+', 'A-', 'B+', 'B-', 'AB+', 'AB-', 'O+', 'O-', 'Unknown']
+        && data.heightCm is number && data.heightCm >= 0 && data.heightCm <= 300
+        && data.weightKg is number && data.weightKg >= 0 && data.weightKg <= 500
+        && isValidString(data.allergies, 0, 600)
+        && isValidString(data.conditions, 0, 800)
+        && isValidString(data.surgeries, 0, 800)
+        && isValidString(data.currentMedications, 0, 800)
+        && isValidString(data.emergencyContactName, 0, 120)
+        && isValidOptionalPhone(data.emergencyContactPhone)
+        && data.waterTargetMl is number && data.waterTargetMl >= 500 && data.waterTargetMl <= 10000
+        && data.preferredLanguage in ['en', 'hi', 'mr']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMedicalHistory(data, userId) {
+      return data.userId == userId
+        && isValidId(data.userId)
+        && isValidString(data.title, 1, 160)
+        && data.category in ['illness', 'condition', 'surgery', 'hospital_visit', 'allergy', 'report', 'vaccination', 'event']
+        && isIsoDate(data.date)
+        && isValidString(data.provider, 0, 160)
+        && isValidString(data.notes, 0, 2000)
+        && isValidString(data.linkedReportId, 0, 128)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMedicalReport(data, userId) {
+      return data.userId == userId
+        && isValidId(data.userId)
+        && isValidString(data.title, 1, 180)
+        && isValidString(data.reportType, 0, 100)
+        && isOptionalIsoDate(data.reportDate)
+        && isValidString(data.fileName, 0, 200)
+        && isValidString(data.imageQualityNote, 0, 600)
+        && isValidString(data.summary, 0, 2500)
+        && isValidString(data.disclaimer, 0, 600)
+        && isValidResultListBoundary(data.results)
+        && isValidQuestionListBoundary(data.doctorQuestions)
+        && isValidString(data.linkedHistoryId, 0, 128)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAppointment(data, userId) {
+      return data.userId == userId
+        && isValidId(data.userId)
+        && isValidString(data.doctorName, 1, 140)
+        && isValidString(data.clinicName, 0, 180)
+        && isIsoDate(data.date)
+        && isOptionalTime(data.time)
+        && isValidString(data.purpose, 0, 240)
+        && isValidString(data.notes, 0, 1500)
+        && isValidString(data.contact, 0, 120)
+        && data.status in ['upcoming', 'completed', 'cancelled']
+        && data.reminderEnabled is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMedication(data, userId) {
+      return data.userId == userId
+        && isValidId(data.userId)
+        && isValidString(data.name, 1, 140)
+        && isValidString(data.dosage, 1, 120)
+        && data.frequency in ['daily', 'weekly', 'as_needed']
+        && data.morning is bool
+        && data.afternoon is bool
+        && data.evening is bool
+        && data.night is bool
+        && isValidString(data.notes, 0, 500)
+        && isOptionalTime(data.reminderTime)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMedicationLog(data, userId) {
+      return data.userId == userId
+        && isValidId(data.userId)
+        && isIsoDate(data.date)
+        && isValidTakenKeyListBoundary(data.takenKeys)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidWaterLog(data, userId) {
+      return data.userId == userId
+        && isValidId(data.userId)
+        && isIsoDate(data.date)
+        && data.totalMl is number && data.totalMl >= 0 && data.totalMl <= 15000
+        && data.targetMl is number && data.targetMl >= 500 && data.targetMl <= 10000
+        && isValidWaterEntryListBoundary(data.entries)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSleepRecord(data, userId) {
+      return data.userId == userId
+        && isValidId(data.userId)
+        && isIsoDate(data.date)
+        && isValidString(data.sleepTime, 4, 10) && data.sleepTime.matches('^([01]\\d|2[0-3]):[0-5]\\d$')
+        && isValidString(data.wakeTime, 4, 10) && data.wakeTime.matches('^([01]\\d|2[0-3]):[0-5]\\d$')
+        && data.durationMinutes is number && data.durationMinutes >= 0 && data.durationMinutes <= 1440
+        && data.quality in ['poor', 'fair', 'good', 'excellent']
+        && isValidString(data.notes, 0, 1000)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMoodRecord(data, userId) {
+      return data.userId == userId
+        && isValidId(data.userId)
+        && isIsoDate(data.date)
+        && data.mood in ['happy', 'calm', 'neutral', 'sad', 'stressed', 'anxious', 'tired']
+        && data.stressLevel is number && data.stressLevel >= 1 && data.stressLevel <= 5
+        && isValidString(data.notes, 0, 1000)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidEmergencyContact(data, userId) {
+      return data.userId == userId
+        && isValidId(data.userId)
+        && isValidString(data.name, 1, 120)
+        && isValidString(data.relationship, 0, 80)
+        && isValidPhone(data.phone)
+        && data.isPrimary is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Personal Health Profile (singleton doc: /users/{userId}/profile/main)
+    match /users/{userId}/profile/{docId} {
+      allow get: if isOwner(userId) && docId == 'main';
+      allow list: if false;
+      allow create: if isOwner(userId) && docId == 'main'
+        && incoming().keys().hasAll(['userId', 'fullName', 'dateOfBirth', 'gender', 'bloodGroup', 'heightCm', 'weightKg', 'allergies', 'conditions', 'surgeries', 'currentMedications', 'emergencyContactName', 'emergencyContactPhone', 'waterTargetMl', 'preferredLanguage', 'createdAt', 'updatedAt'])
+        && incoming().keys().hasOnly(['userId', 'fullName', 'dateOfBirth', 'gender', 'bloodGroup', 'heightCm', 'weightKg', 'allergies', 'conditions', 'surgeries', 'currentMedications', 'emergencyContactName', 'emergencyContactPhone', 'waterTargetMl', 'preferredLanguage', 'createdAt', 'updatedAt'])
+        && isValidProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isOwner(userId) && docId == 'main'
+        && isValidProfile(incoming(), userId)
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'dateOfBirth', 'gender', 'bloodGroup', 'heightCm', 'weightKg', 'allergies', 'conditions', 'surgeries', 'currentMedications', 'emergencyContactName', 'emergencyContactPhone', 'waterTargetMl', 'preferredLanguage', 'updatedAt']);
+      allow delete: if isOwner(userId) && docId == 'main';
+    }
+
+    // Medical History
+    match /users/{userId}/medicalHistory/{recordId} {
+      allow get: if isOwner(userId) && isValidId(recordId) && (resource == null || existing().userId == userId);
+      allow list: if isOwner(userId) && resource.data.userId == userId;
+      allow create: if isOwner(userId) && isValidId(recordId)
+        && incoming().keys().hasAll(['userId', 'title', 'category', 'date', 'provider', 'notes', 'linkedReportId', 'createdAt', 'updatedAt'])
+        && incoming().keys().hasOnly(['userId', 'title', 'category', 'date', 'provider', 'notes', 'linkedReportId', 'createdAt', 'updatedAt'])
+        && isValidMedicalHistory(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isOwner(userId) && isValidId(recordId)
+        && isValidMedicalHistory(incoming(), userId)
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'category', 'date', 'provider', 'notes', 'linkedReportId', 'updatedAt']);
+      allow delete: if isOwner(userId) && isValidId(recordId) && existing().userId == userId;
+    }
+
+    // Medical Reports (structured summaries only)
+    match /users/{userId}/medicalReports/{reportId} {
+      allow get: if isOwner(userId) && isValidId(reportId) && (resource == null || existing().userId == userId);
+      allow list: if isOwner(userId) && resource.data.userId == userId;
+      allow create: if isOwner(userId) && isValidId(reportId)
+        && incoming().keys().hasAll(['userId', 'title', 'reportType', 'reportDate', 'fileName', 'imageQualityNote', 'summary', 'disclaimer', 'results', 'doctorQuestions', 'linkedHistoryId', 'createdAt', 'updatedAt'])
+        && incoming().keys().hasOnly(['userId', 'title', 'reportType', 'reportDate', 'fileName', 'imageQualityNote', 'summary', 'disclaimer', 'results', 'doctorQuestions', 'linkedHistoryId', 'createdAt', 'updatedAt'])
+        && isValidMedicalReport(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isOwner(userId) && isValidId(reportId)
+        && isValidMedicalReport(incoming(), userId)
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'reportType', 'reportDate', 'linkedHistoryId', 'updatedAt']);
+      allow delete: if isOwner(userId) && isValidId(reportId) && existing().userId == userId;
+    }
+
+    // Doctor Appointments
+    match /users/{userId}/appointments/{appointmentId} {
+      allow get: if isOwner(userId) && isValidId(appointmentId) && (resource == null || existing().userId == userId);
+      allow list: if isOwner(userId) && resource.data.userId == userId;
+      allow create: if isOwner(userId) && isValidId(appointmentId)
+        && incoming().keys().hasAll(['userId', 'doctorName', 'clinicName', 'date', 'time', 'purpose', 'notes', 'contact', 'status', 'reminderEnabled', 'createdAt', 'updatedAt'])
+        && incoming().keys().hasOnly(['userId', 'doctorName', 'clinicName', 'date', 'time', 'purpose', 'notes', 'contact', 'status', 'reminderEnabled', 'createdAt', 'updatedAt'])
+        && isValidAppointment(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isOwner(userId) && isValidId(appointmentId)
+        && isValidAppointment(incoming(), userId)
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['doctorName', 'clinicName', 'date', 'time', 'purpose', 'notes', 'contact', 'status', 'reminderEnabled', 'updatedAt']);
+      allow delete: if isOwner(userId) && isValidId(appointmentId) && existing().userId == userId;
+    }
+
+    // Medications
+    match /users/{userId}/medications/{medId} {
+      allow get: if isOwner(userId) && isValidId(medId) && (resource == null || existing().userId == userId);
+      allow list: if isOwner(userId) && resource.data.userId == userId;
+      allow create: if isOwner(userId) && isValidId(medId)
+        && incoming().keys().hasAll(['userId', 'name', 'dosage', 'frequency', 'morning', 'afternoon', 'evening', 'night', 'notes', 'reminderTime', 'createdAt', 'updatedAt'])
+        && incoming().keys().hasOnly(['userId', 'name', 'dosage', 'frequency', 'morning', 'afternoon', 'evening', 'night', 'notes', 'reminderTime', 'createdAt', 'updatedAt'])
+        && isValidMedication(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isOwner(userId) && isValidId(medId)
+        && isValidMedication(incoming(), userId)
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'dosage', 'frequency', 'morning', 'afternoon', 'evening', 'night', 'notes', 'reminderTime', 'updatedAt']);
+      allow delete: if isOwner(userId) && isValidId(medId) && existing().userId == userId;
+    }
+
+    // Medication Logs (docId = YYYY-MM-DD)
+    match /users/{userId}/medicationLogs/{logId} {
+      allow get: if isOwner(userId) && isIsoDate(logId) && (resource == null || existing().userId == userId);
+      allow list: if isOwner(userId) && resource.data.userId == userId;
+      allow create: if isOwner(userId) && isIsoDate(logId)
+        && logId == incoming().date
+        && incoming().keys().hasAll(['userId', 'date', 'takenKeys', 'updatedAt'])
+        && incoming().keys().hasOnly(['userId', 'date', 'takenKeys', 'updatedAt'])
+        && isValidMedicationLog(incoming(), userId)
+        && incoming().updatedAt == request.time;
+      allow update: if isOwner(userId) && isIsoDate(logId)
+        && isValidMedicationLog(incoming(), userId)
+        && incoming().userId == existing().userId
+        && incoming().date == existing().date
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['takenKeys', 'updatedAt']);
+      allow delete: if isOwner(userId) && isIsoDate(logId) && existing().userId == userId;
+    }
+
+    // Water Intake Logs (docId = YYYY-MM-DD)
+    match /users/{userId}/waterLogs/{dateKey} {
+      allow get: if isOwner(userId) && isIsoDate(dateKey) && (resource == null || existing().userId == userId);
+      allow list: if isOwner(userId) && resource.data.userId == userId;
+      allow create: if isOwner(userId) && isIsoDate(dateKey)
+        && dateKey == incoming().date
+        && incoming().keys().hasAll(['userId', 'date', 'totalMl', 'targetMl', 'entries', 'updatedAt'])
+        && incoming().keys().hasOnly(['userId', 'date', 'totalMl', 'targetMl', 'entries', 'updatedAt'])
+        && isValidWaterLog(incoming(), userId)
+        && incoming().updatedAt == request.time;
+      allow update: if isOwner(userId) && isIsoDate(dateKey)
+        && isValidWaterLog(incoming(), userId)
+        && incoming().userId == existing().userId
+        && incoming().date == existing().date
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['totalMl', 'targetMl', 'entries', 'updatedAt']);
+      allow delete: if isOwner(userId) && isIsoDate(dateKey) && existing().userId == userId;
+    }
+
+    // Sleep Records
+    match /users/{userId}/sleepRecords/{recordId} {
+      allow get: if isOwner(userId) && isValidId(recordId) && (resource == null || existing().userId == userId);
+      allow list: if isOwner(userId) && resource.data.userId == userId;
+      allow create: if isOwner(userId) && isValidId(recordId)
+        && incoming().keys().hasAll(['userId', 'date', 'sleepTime', 'wakeTime', 'durationMinutes', 'quality', 'notes', 'createdAt', 'updatedAt'])
+        && incoming().keys().hasOnly(['userId', 'date', 'sleepTime', 'wakeTime', 'durationMinutes', 'quality', 'notes', 'createdAt', 'updatedAt'])
+        && isValidSleepRecord(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isOwner(userId) && isValidId(recordId)
+        && isValidSleepRecord(incoming(), userId)
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['date', 'sleepTime', 'wakeTime', 'durationMinutes', 'quality', 'notes', 'updatedAt']);
+      allow delete: if isOwner(userId) && isValidId(recordId) && existing().userId == userId;
+    }
+
+    // Mood Records
+    match /users/{userId}/moodRecords/{recordId} {
+      allow get: if isOwner(userId) && isValidId(recordId) && (resource == null || existing().userId == userId);
+      allow list: if isOwner(userId) && resource.data.userId == userId;
+      allow create: if isOwner(userId) && isValidId(recordId)
+        && incoming().keys().hasAll(['userId', 'date', 'mood', 'stressLevel', 'notes', 'createdAt', 'updatedAt'])
+        && incoming().keys().hasOnly(['userId', 'date', 'mood', 'stressLevel', 'notes', 'createdAt', 'updatedAt'])
+        && isValidMoodRecord(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isOwner(userId) && isValidId(recordId)
+        && isValidMoodRecord(incoming(), userId)
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['date', 'mood', 'stressLevel', 'notes', 'updatedAt']);
+      allow delete: if isOwner(userId) && isValidId(recordId) && existing().userId == userId;
+    }
+
+    // Emergency Contacts
+    match /users/{userId}/emergencyContacts/{contactId} {
+      allow get: if isOwner(userId) && isValidId(contactId) && (resource == null || existing().userId == userId);
+      allow list: if isOwner(userId) && resource.data.userId == userId;
+      allow create: if isOwner(userId) && isValidId(contactId)
+        && incoming().keys().hasAll(['userId', 'name', 'relationship', 'phone', 'isPrimary', 'createdAt', 'updatedAt'])
+        && incoming().keys().hasOnly(['userId', 'name', 'relationship', 'phone', 'isPrimary', 'createdAt', 'updatedAt'])
+        && isValidEmergencyContact(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isOwner(userId) && isValidId(contactId)
+        && isValidEmergencyContact(incoming(), userId)
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'relationship', 'phone', 'isPrimary', 'updatedAt']);
+      allow delete: if isOwner(userId) && isValidId(contactId) && existing().userId == userId;
+    }
+  }
+}

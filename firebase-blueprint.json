@@ -1,0 +1,222 @@
+{
+  "entities": {
+    "HealthProfile": {
+      "title": "HealthProfile",
+      "description": "User's private personal health profile stored at /users/{userId}/profile/main.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "fullName": { "type": "string", "maxLength": 120 },
+        "dateOfBirth": { "type": "string", "maxLength": 20 },
+        "gender": { "type": "string", "enum": ["", "female", "male", "non_binary", "prefer_not_to_say"], "maxLength": 30 },
+        "bloodGroup": { "type": "string", "enum": ["", "A+", "A-", "B+", "B-", "AB+", "AB-", "O+", "O-", "Unknown"], "maxLength": 15 },
+        "heightCm": { "type": "number" },
+        "weightKg": { "type": "number" },
+        "allergies": { "type": "string", "maxLength": 600 },
+        "conditions": { "type": "string", "maxLength": 800 },
+        "surgeries": { "type": "string", "maxLength": 800 },
+        "currentMedications": { "type": "string", "maxLength": 800 },
+        "emergencyContactName": { "type": "string", "maxLength": 120 },
+        "emergencyContactPhone": { "type": "string", "maxLength": 30 },
+        "waterTargetMl": { "type": "number" },
+        "preferredLanguage": { "type": "string", "enum": ["en", "hi", "mr"], "maxLength": 5 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "fullName", "dateOfBirth", "gender", "bloodGroup", "heightCm", "weightKg", "allergies", "conditions", "surgeries", "currentMedications", "emergencyContactName", "emergencyContactPhone", "waterTargetMl", "preferredLanguage", "createdAt", "updatedAt"]
+    },
+    "MedicalHistoryRecord": {
+      "title": "MedicalHistoryRecord",
+      "description": "Chronological health history entry owned by the user.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "category": { "type": "string", "enum": ["illness", "condition", "surgery", "hospital_visit", "allergy", "report", "vaccination", "event"], "maxLength": 30 },
+        "date": { "type": "string", "minLength": 4, "maxLength": 20 },
+        "provider": { "type": "string", "maxLength": 160 },
+        "notes": { "type": "string", "maxLength": 2000 },
+        "linkedReportId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "title", "category", "date", "provider", "notes", "linkedReportId", "createdAt", "updatedAt"]
+    },
+    "MedicalReportRecord": {
+      "title": "MedicalReportRecord",
+      "description": "Structured summary extracted from an uploaded medical report (no raw PDF/image binary stored).",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 180 },
+        "reportType": { "type": "string", "maxLength": 100 },
+        "reportDate": { "type": "string", "maxLength": 20 },
+        "fileName": { "type": "string", "maxLength": 200 },
+        "imageQualityNote": { "type": "string", "maxLength": 600 },
+        "summary": { "type": "string", "maxLength": 2500 },
+        "disclaimer": { "type": "string", "maxLength": 600 },
+        "results": { "type": "array", "description": "Max 60 extracted lab values" },
+        "doctorQuestions": { "type": "array", "description": "Max 15 suggested questions for a doctor" },
+        "linkedHistoryId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "title", "reportType", "reportDate", "fileName", "imageQualityNote", "summary", "disclaimer", "results", "doctorQuestions", "linkedHistoryId", "createdAt", "updatedAt"]
+    },
+    "AppointmentRecord": {
+      "title": "AppointmentRecord",
+      "description": "Doctor appointment scheduled/tracked by the user.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "doctorName": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "clinicName": { "type": "string", "maxLength": 180 },
+        "date": { "type": "string", "minLength": 4, "maxLength": 20 },
+        "time": { "type": "string", "maxLength": 20 },
+        "purpose": { "type": "string", "maxLength": 240 },
+        "notes": { "type": "string", "maxLength": 1500 },
+        "contact": { "type": "string", "maxLength": 120 },
+        "status": { "type": "string", "enum": ["upcoming", "completed", "cancelled"], "maxLength": 20 },
+        "reminderEnabled": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "doctorName", "clinicName", "date", "time", "purpose", "notes", "contact", "status", "reminderEnabled", "createdAt", "updatedAt"]
+    },
+    "MedicationRecord": {
+      "title": "MedicationRecord",
+      "description": "Scheduled medication configured by the user.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "dosage": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "frequency": { "type": "string", "enum": ["daily", "weekly", "as_needed"], "maxLength": 20 },
+        "morning": { "type": "boolean" },
+        "afternoon": { "type": "boolean" },
+        "evening": { "type": "boolean" },
+        "night": { "type": "boolean" },
+        "notes": { "type": "string", "maxLength": 500 },
+        "reminderTime": { "type": "string", "maxLength": 20 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "name", "dosage", "frequency", "morning", "afternoon", "evening", "night", "notes", "reminderTime", "createdAt", "updatedAt"]
+    },
+    "MedicationLogRecord": {
+      "title": "MedicationLogRecord",
+      "description": "Daily taken-dose keys for a YYYY-MM-DD date document.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "date": { "type": "string", "minLength": 8, "maxLength": 20 },
+        "takenKeys": { "type": "array", "description": "Max 100 dose keys" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "date", "takenKeys", "updatedAt"]
+    },
+    "WaterDayRecord": {
+      "title": "WaterDayRecord",
+      "description": "Daily water intake log keyed by YYYY-MM-DD.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "date": { "type": "string", "minLength": 8, "maxLength": 20 },
+        "totalMl": { "type": "number" },
+        "targetMl": { "type": "number" },
+        "entries": { "type": "array", "description": "Max 80 intake entries" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "date", "totalMl", "targetMl", "entries", "updatedAt"]
+    },
+    "SleepRecord": {
+      "title": "SleepRecord",
+      "description": "Daily sleep log entered by the user.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "date": { "type": "string", "minLength": 8, "maxLength": 20 },
+        "sleepTime": { "type": "string", "minLength": 4, "maxLength": 10 },
+        "wakeTime": { "type": "string", "minLength": 4, "maxLength": 10 },
+        "durationMinutes": { "type": "number" },
+        "quality": { "type": "string", "enum": ["poor", "fair", "good", "excellent"], "maxLength": 20 },
+        "notes": { "type": "string", "maxLength": 1000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "date", "sleepTime", "wakeTime", "durationMinutes", "quality", "notes", "createdAt", "updatedAt"]
+    },
+    "MoodRecord": {
+      "title": "MoodRecord",
+      "description": "Daily mental wellness mood and stress record.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "date": { "type": "string", "minLength": 8, "maxLength": 20 },
+        "mood": { "type": "string", "enum": ["happy", "calm", "neutral", "sad", "stressed", "anxious", "tired"], "maxLength": 20 },
+        "stressLevel": { "type": "number" },
+        "notes": { "type": "string", "maxLength": 1000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "date", "mood", "stressLevel", "notes", "createdAt", "updatedAt"]
+    },
+    "EmergencyContactRecord": {
+      "title": "EmergencyContactRecord",
+      "description": "User's personal emergency contact entry.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "relationship": { "type": "string", "maxLength": 80 },
+        "phone": { "type": "string", "minLength": 3, "maxLength": 30 },
+        "isPrimary": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "name", "relationship", "phone", "isPrimary", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/profile/main": {
+      "schema": { "$ref": "#/entities/HealthProfile" },
+      "description": "Owner-only personal health profile document."
+    },
+    "/users/{userId}/medicalHistory/{recordId}": {
+      "schema": { "$ref": "#/entities/MedicalHistoryRecord" },
+      "description": "Owner-only medical history timeline entries."
+    },
+    "/users/{userId}/medicalReports/{reportId}": {
+      "schema": { "$ref": "#/entities/MedicalReportRecord" },
+      "description": "Owner-only AI-extracted medical report summaries."
+    },
+    "/users/{userId}/appointments/{appointmentId}": {
+      "schema": { "$ref": "#/entities/AppointmentRecord" },
+      "description": "Owner-only doctor appointments."
+    },
+    "/users/{userId}/medications/{medId}": {
+      "schema": { "$ref": "#/entities/MedicationRecord" },
+      "description": "Owner-only medication schedules."
+    },
+    "/users/{userId}/medicationLogs/{logId}": {
+      "schema": { "$ref": "#/entities/MedicationLogRecord" },
+      "description": "Owner-only daily medication adherence logs keyed by YYYY-MM-DD."
+    },
+    "/users/{userId}/waterLogs/{dateKey}": {
+      "schema": { "$ref": "#/entities/WaterDayRecord" },
+      "description": "Owner-only daily water intake logs keyed by YYYY-MM-DD."
+    },
+    "/users/{userId}/sleepRecords/{recordId}": {
+      "schema": { "$ref": "#/entities/SleepRecord" },
+      "description": "Owner-only sleep tracker logs."
+    },
+    "/users/{userId}/moodRecords/{recordId}": {
+      "schema": { "$ref": "#/entities/MoodRecord" },
+      "description": "Owner-only mood and stress logs."
+    },
+    "/users/{userId}/emergencyContacts/{contactId}": {
+      "schema": { "$ref": "#/entities/EmergencyContactRecord" },
+      "description": "Owner-only emergency contacts."
+    }
+  }
+}

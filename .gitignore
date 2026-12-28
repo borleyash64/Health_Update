@@ -36,3 +36,13 @@ dist-ssr/
 *.njsproj
 *.sln
 *.sw?
+
+# Additional sensitive credentials
+*service-account*.json
+*firebase-adminsdk*.json
+*.pem
+*.key
+
+# Deployment and local tooling
+.netlify/
+.vercel/
