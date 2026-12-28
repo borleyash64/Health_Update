@@ -9,7 +9,11 @@ import cors from "cors";
 import helmet from "helmet";
 import rateLimit from "express-rate-limit";
 import { GoogleGenAI } from "@google/genai";
-import { initFirebaseAdmin, isFirebaseAdminConfigured, requireVerifiedUser } from "./server/auth.ts";
+import {
+  getAuthConfigStatus,
+  requireVerifiedUser,
+  warmUpAuthKeys,
+} from "./server/auth.ts";
 import {
   chatBodySchema,
   formatZodError,
@@ -29,7 +33,7 @@ import {
 const MISSING_KEY_ERROR =
   "AI service is not configured on the server right now. Please try again later.";
 
-const DEFAULT_PROD_ORIGINS = ["https://health-symptom-check.netlify.app"];
+const DEFAULT_PROD_ORIGINS = ["https://health-updat-e.netlify.app"];
 const DEFAULT_DEV_ORIGINS = [
   "http://localhost:3000",
   "http://127.0.0.1:3000",
@@ -198,11 +202,11 @@ export function createApp() {
       // API-only production deployments return JSON; keep CSP strict when not serving Vite dev assets
       contentSecurityPolicy: isProd && process.env.SERVE_STATIC !== "true"
         ? {
-            directives: {
-              defaultSrc: ["'none'"],
-              frameAncestors: ["'none'"],
-            },
-          }
+          directives: {
+            defaultSrc: ["'none'"],
+            frameAncestors: ["'none'"],
+          },
+        }
         : false,
       crossOriginEmbedderPolicy: false,
       crossOriginResourcePolicy: { policy: "cross-origin" },
@@ -235,10 +239,14 @@ export function createApp() {
 
   // Public health check (intentionally separate from auth middleware & AI rate limiting)
   app.get("/api/health", (_req, res) => {
+    const authStatus = getAuthConfigStatus();
     res.json({
       ok: true,
       aiConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
-      authConfigured: isFirebaseAdminConfigured(),
+      authConfigured: authStatus.configured,
+      authMode: authStatus.mode,
+      jwksCacheValid: authStatus.jwksCacheValid,
+      jwksCachedKeys: authStatus.jwksCachedKeys,
     });
   });
 
@@ -330,15 +338,15 @@ Important rules:
 
       const conditions = Array.isArray(parsed.conditions)
         ? parsed.conditions
-            .filter((c: any) => c && typeof c.condition === "string")
-            .slice(0, 8)
-            .map((c: any) => ({
-              condition: String(c.condition).slice(0, 120),
-              description: String(c.description || "").slice(0, 500),
-              riskLevel: c.riskLevel === "High" || c.riskLevel === "Medium" ? c.riskLevel : "Low",
-              basicAdvice: String(c.basicAdvice || "").slice(0, 600),
-              whenToSeeDoctor: String(c.whenToSeeDoctor || "").slice(0, 500),
-            }))
+          .filter((c: any) => c && typeof c.condition === "string")
+          .slice(0, 8)
+          .map((c: any) => ({
+            condition: String(c.condition).slice(0, 120),
+            description: String(c.description || "").slice(0, 500),
+            riskLevel: c.riskLevel === "High" || c.riskLevel === "Medium" ? c.riskLevel : "Low",
+            basicAdvice: String(c.basicAdvice || "").slice(0, 600),
+            whenToSeeDoctor: String(c.whenToSeeDoctor || "").slice(0, 500),
+          }))
         : [];
 
       const modelWarning = typeof parsed.emergencyWarning === "string" ? parsed.emergencyWarning.trim() : "";
@@ -517,10 +525,10 @@ CRITICAL SAFETY RULES:
           isPdf
             ? { type: "document" as const, mime_type: "application/pdf", data: compactBase64 }
             : {
-                type: "image" as const,
-                mime_type: fileCheck.normalizedMime as "image/jpeg" | "image/png",
-                data: compactBase64,
-              },
+              type: "image" as const,
+              mime_type: fileCheck.normalizedMime as "image/jpeg" | "image/png",
+              data: compactBase64,
+            },
           { type: "text" as const, text: prompt },
         ],
         store: false,
@@ -575,23 +583,23 @@ CRITICAL SAFETY RULES:
 
       const results = Array.isArray(parsed.results)
         ? parsed.results
-            .filter((r: any) => r && typeof r.testName === "string" && r.testName.trim())
-            .slice(0, 60)
-            .map((r: any) => ({
-              testName: String(r.testName).slice(0, 140),
-              value: String(r.value ?? "").slice(0, 80),
-              unit: String(r.unit ?? "").slice(0, 40),
-              referenceRange: String(r.referenceRange ?? "Not provided").slice(0, 100),
-              status: validStatuses.has(r.status) ? r.status : "unable_to_determine",
-              explanation: String(r.explanation ?? "").slice(0, 400),
-            }))
+          .filter((r: any) => r && typeof r.testName === "string" && r.testName.trim())
+          .slice(0, 60)
+          .map((r: any) => ({
+            testName: String(r.testName).slice(0, 140),
+            value: String(r.value ?? "").slice(0, 80),
+            unit: String(r.unit ?? "").slice(0, 40),
+            referenceRange: String(r.referenceRange ?? "Not provided").slice(0, 100),
+            status: validStatuses.has(r.status) ? r.status : "unable_to_determine",
+            explanation: String(r.explanation ?? "").slice(0, 400),
+          }))
         : [];
 
       const doctorQuestions = Array.isArray(parsed.doctorQuestions)
         ? parsed.doctorQuestions
-            .filter((q: any) => typeof q === "string" && q.trim())
-            .slice(0, 15)
-            .map((q: string) => q.slice(0, 300))
+          .filter((q: any) => typeof q === "string" && q.trim())
+          .slice(0, 15)
+          .map((q: string) => q.slice(0, 300))
         : [];
 
       const rawDate = String(parsed.reportDate || "").trim();
@@ -606,7 +614,7 @@ CRITICAL SAFETY RULES:
         summary: String(parsed.summary || "No summary available.").slice(0, 2500),
         disclaimer: String(
           parsed.disclaimer ||
-            "This AI-generated breakdown is for educational understanding only and is not a medical diagnosis. Always review lab results with a qualified doctor."
+          "This AI-generated breakdown is for educational understanding only and is not a medical diagnosis. Always review lab results with a qualified doctor."
         ).slice(0, 600),
         results,
         doctorQuestions,
@@ -730,9 +738,9 @@ Return a warm 2-sentence overview, 2-3 factual highlights grounded strictly in t
               if (safeUrl && !placesByUrl.has(safeUrl)) {
                 const snippets = Array.isArray(place.review_snippets)
                   ? place.review_snippets
-                      .map((s: any) => (typeof s === "string" ? s : s?.text || ""))
-                      .filter(Boolean)
-                      .slice(0, 3)
+                    .map((s: any) => (typeof s === "string" ? s : s?.text || ""))
+                    .filter(Boolean)
+                    .slice(0, 3)
                   : [];
                 placesByUrl.set(safeUrl, {
                   uri: safeUrl,
@@ -751,9 +759,9 @@ Return a warm 2-sentence overview, 2-3 factual highlights grounded strictly in t
                   if (safeUrl && !placesByUrl.has(safeUrl)) {
                     const snippets = Array.isArray(ann.review_snippets)
                       ? ann.review_snippets
-                          .map((s: any) => (typeof s === "string" ? s : s?.text || ""))
-                          .filter(Boolean)
-                          .slice(0, 3)
+                        .map((s: any) => (typeof s === "string" ? s : s?.text || ""))
+                        .filter(Boolean)
+                        .slice(0, 3)
                       : [];
                     placesByUrl.set(safeUrl, {
                       uri: safeUrl,
@@ -816,7 +824,8 @@ Return a warm 2-sentence overview, 2-3 factual highlights grounded strictly in t
 }
 
 async function startServer() {
-  initFirebaseAdmin();
+  // Non-blocking warm-up of Google's public Firebase JWKS signing keys
+  void warmUpAuthKeys();
 
   const app = createApp();
   const PORT = Number(process.env.PORT) || 3000;

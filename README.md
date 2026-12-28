@@ -1,7 +1,7 @@
 
 This contains everything you need to run your app locally.
 
-View your app: https://health-symptom-check.netlify.app/
+View your app: https://health-updat-e.netlify.app/
 
 ## Run Locally
 
