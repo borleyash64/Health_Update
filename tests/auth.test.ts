@@ -7,6 +7,7 @@ import {
   AuthVerificationError,
   DEFAULT_FIREBASE_PROJECT_ID,
   createFirebaseTokenVerifier,
+  createOptionalVerifiedUser,
   createRequireVerifiedUser,
   type AuthenticatedRequest,
 } from "../server/auth.ts";
@@ -527,6 +528,61 @@ describe("Firebase JWKS ID Token Verifier (jose)", () => {
     assert.equal(valid.auth.uid, "user_12345abc");
     assert.equal(valid.auth.emailVerified, true);
   });
+
+  it("optionalVerifiedUser allows guests without Authorization and validates tokens when sent", async () => {
+    const now = 1_700_000_000_000;
+    const nowSec = Math.floor(now / 1000);
+    const verifier = createFirebaseTokenVerifier({
+      projectId: PROJECT_ID,
+      nowMs: () => now,
+      fetchImpl: async () => makeJwksResponse([primaryKey.publicJwk]),
+    });
+    const middleware = createOptionalVerifiedUser(verifier);
+
+    const runMiddleware = (authHeader?: string) =>
+      new Promise<{ status: number; body: any; calledNext: boolean; auth?: any }>((resolve) => {
+        let statusCode = 200;
+        let calledNext = false;
+        const req = { headers: authHeader ? { authorization: authHeader } : {} } as AuthenticatedRequest;
+        const res = {
+          status(code: number) {
+            statusCode = code;
+            return this;
+          },
+          json(payload: any) {
+            resolve({ status: statusCode, body: payload, calledNext, auth: req.auth });
+            return this;
+          },
+        } as any;
+        middleware(req, res, () => {
+          calledNext = true;
+          resolve({ status: statusCode, body: null, calledNext, auth: req.auth });
+        });
+      });
+
+    // Guest with no header is allowed through with req.auth undefined
+    const guest = await runMiddleware();
+    assert.equal(guest.calledNext, true);
+    assert.equal(guest.auth, undefined);
+
+    // Invalid token is still rejected
+    const invalid = await runMiddleware("Bearer not.a.valid.token");
+    assert.equal(invalid.status, 401);
+    assert.equal(invalid.calledNext, false);
+
+    // Unverified token is still rejected
+    const unverifiedToken = await signToken(primaryKey, { email_verified: false }, {}, nowSec);
+    const unverified = await runMiddleware(`Bearer ${unverifiedToken}`);
+    assert.equal(unverified.status, 403);
+    assert.equal(unverified.calledNext, false);
+
+    // Valid verified token attaches req.auth
+    const validToken = await signToken(primaryKey, {}, {}, nowSec);
+    const valid = await runMiddleware(`Bearer ${validToken}`);
+    assert.equal(valid.calledNext, true);
+    assert.equal(valid.auth.uid, "user_12345abc");
+    assert.equal(valid.auth.emailVerified, true);
+  });
 });
 
 describe("Server health and protected AI endpoints", () => {
@@ -559,17 +615,10 @@ describe("Server health and protected AI endpoints", () => {
     assert.equal(typeof data.jwksCachedKeys, "number");
   });
 
-  it("all six protected Gemini endpoints reject unauthenticated requests with 401", async () => {
-    const endpoints = [
-      "/api/symptoms",
-      "/api/medicine",
-      "/api/chat",
-      "/api/report-analyze",
-      "/api/insights",
-      "/api/nearby",
-    ];
+  it("protected personal-data AI endpoints reject unauthenticated requests with 401", async () => {
+    const protectedEndpoints = ["/api/report-analyze", "/api/insights"];
 
-    for (const ep of endpoints) {
+    for (const ep of protectedEndpoints) {
       const res = await fetch(`${baseUrl}${ep}`, {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -577,5 +626,96 @@ describe("Server health and protected AI endpoints", () => {
       });
       assert.equal(res.status, 401, `Expected 401 on ${ep}, got ${res.status}`);
     }
+  });
+
+  it("public educational AI endpoints allow guest access with input validation and size caps", async () => {
+    const publicEndpoints = [
+      "/api/symptoms",
+      "/api/medicine",
+      "/api/chat",
+      "/api/nearby",
+    ];
+
+    for (const ep of publicEndpoints) {
+      const res = await fetch(`${baseUrl}${ep}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      // Must pass auth as guest and hit Zod validation (400), never 401/403
+      assert.equal(res.status, 400, `Expected 400 validation error for guest on ${ep}, got ${res.status}`);
+    }
+
+    // Oversized body (>64kb) on public endpoint is rejected with 413
+    const oversized = await fetch(`${baseUrl}/api/symptoms`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ symptoms: "a".repeat(70_000) }),
+    });
+    assert.equal(oversized.status, 413);
+
+    // Invalid Bearer token on public endpoint is still rejected with 401
+    const badTokenRes = await fetch(`${baseUrl}/api/symptoms`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer invalid-token",
+      },
+      body: JSON.stringify({ symptoms: "mild headache" }),
+    });
+    assert.equal(badTokenRes.status, 401);
+
+    // Guest submitting non-null profileContext on /api/symptoms is rejected with 400
+    const guestSymptomProfile = await fetch(`${baseUrl}/api/symptoms`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        symptoms: "mild headache",
+        profileContext: { age: 30, conditions: "asthma" },
+      }),
+    });
+    assert.equal(guestSymptomProfile.status, 400);
+
+    // Guest submitting non-null profileContext on /api/chat is rejected with 400
+    const guestChatProfile = await fetch(`${baseUrl}/api/chat`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        contents: [{ role: "user", parts: [{ text: "hello" }] }],
+        profileContext: { age: 30, allergies: "penicillin" },
+      }),
+    });
+    assert.equal(guestChatProfile.status, 400);
+  });
+
+  it("unknown /api/* routes return 404 without consuming AI rate-limit quotas", async () => {
+    const res = await fetch(`${baseUrl}/api/does-not-exist`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    assert.equal(res.status, 404);
+    assert.equal(res.headers.get("ratelimit-limit"), null);
+    assert.equal(res.headers.get("ratelimit-remaining"), null);
+  });
+
+  it("protected routes decrement rate-limit quota only once per request", async () => {
+    const first = await fetch(`${baseUrl}/api/report-analyze`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    assert.equal(first.status, 401);
+    const remainingAfterFirst = Number(first.headers.get("ratelimit-remaining"));
+
+    const second = await fetch(`${baseUrl}/api/insights`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    assert.equal(second.status, 401);
+    const remainingAfterSecond = Number(second.headers.get("ratelimit-remaining"));
+
+    assert.equal(remainingAfterFirst - remainingAfterSecond, 1);
   });
 });

@@ -150,11 +150,26 @@ export function NearbyServices({ defaultType = 'doctors' }: NearbyServicesProps)
         }
       },
       (geoError) => {
-        setError(
-          'Unable to retrieve your location. Please ensure location permissions are granted in your browser.'
-        );
+        if (geoError.code === geoError.TIMEOUT) {
+          setError(
+            'Location request timed out after 10 seconds. Please check your device GPS or browser location settings and try again.'
+          );
+        } else if (geoError.code === geoError.PERMISSION_DENIED) {
+          setError(
+            'Location permission was denied. Please allow location access in your browser and try again.'
+          );
+        } else {
+          setError(
+            'Unable to retrieve your location. Please ensure location permissions are granted in your browser.'
+          );
+        }
         console.error(geoError);
         setIsLoading(false);
+      },
+      {
+        enableHighAccuracy: false,
+        timeout: 10_000,
+        maximumAge: 60_000,
       }
     );
   };

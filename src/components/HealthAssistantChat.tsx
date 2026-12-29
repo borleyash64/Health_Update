@@ -77,7 +77,7 @@ function stripMarkdownForSpeech(text: string): string {
 }
 
 export function HealthAssistantChat() {
-  const { profile, preferredLanguage, setPreferredLanguage } = useHealthData();
+  const { authMode, profile, preferredLanguage, setPreferredLanguage } = useHealthData();
   const [language, setLanguage] = useState<LanguageCode>(preferredLanguage);
   const [useProfileContext, setUseProfileContext] = useState(true);
   const [messages, setMessages] = useState<Message[]>([
@@ -250,7 +250,7 @@ export function HealthAssistantChat() {
     setVoiceError(null);
 
     const profileContext =
-      useProfileContext && profile
+      authMode === 'authenticated' && useProfileContext && profile
         ? {
             age: calculateAge(profile.dateOfBirth),
             gender: profile.gender,

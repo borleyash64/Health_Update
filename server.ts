@@ -11,8 +11,10 @@ import rateLimit from "express-rate-limit";
 import { GoogleGenAI } from "@google/genai";
 import {
   getAuthConfigStatus,
+  optionalVerifiedUser,
   requireVerifiedUser,
   warmUpAuthKeys,
+  type AuthenticatedRequest,
 } from "./server/auth.ts";
 import {
   chatBodySchema,
@@ -163,7 +165,40 @@ function detectEmergencyKeywords(text: string): string {
   return "";
 }
 
+const GEMINI_TIMEOUT_MS = 40_000;
+const GEMINI_REPORT_TIMEOUT_MS = 60_000;
+
+class TimeoutError extends Error {
+  readonly status = 504;
+  constructor(message: string) {
+    super(message);
+    this.name = "TimeoutError";
+  }
+}
+
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new TimeoutError(message)), timeoutMs);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
 function handleAiError(res: express.Response, err: any, publicFallbackMessage: string) {
+  if (err instanceof TimeoutError || err?.name === "TimeoutError") {
+    return res.status(504).json({
+      error: "The AI service took too long to respond. Please try again shortly.",
+    });
+  }
+
   const status = typeof err?.status === "number" ? err.status : 500;
   const msg = String(err?.message || "");
   console.error("[ai-error]", publicFallbackMessage, { status, message: msg.slice(0, 300) });
@@ -251,10 +286,23 @@ export function createApp() {
   });
 
   // Body parsers with strict payload caps
+  const publicJson = express.json({ limit: "64kb" });
   const defaultJson = express.json({ limit: "256kb" });
   const reportJson = express.json({ limit: "10mb" });
 
-  // Rate limiting for protected AI proxy endpoints
+  // Stricter IP-based rate limit for unauthenticated guest calls on public AI endpoints
+  const guestAiLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max: 20,
+    standardHeaders: true,
+    legacyHeaders: false,
+    skip: (req) => Boolean((req as AuthenticatedRequest).auth),
+    message: {
+      error: "Guest AI request limit reached. Please sign in for a higher limit or try again in a few minutes.",
+    },
+  });
+
+  // Rate limit for authenticated verified-user AI proxy endpoints
   const aiLimiter = rateLimit({
     windowMs: 15 * 60 * 1000,
     max: 60,
@@ -263,16 +311,22 @@ export function createApp() {
     message: { error: "Too many AI requests from this client. Please try again in a few minutes." },
   });
 
-  // Protected API router: requires valid Firebase ID token + verified email
-  const aiRouter = express.Router();
-  aiRouter.use(aiLimiter);
-  aiRouter.use(requireVerifiedUser);
+  // Route-scoped middleware arrays (prevents unmatched routes or protected routes from
+  // hitting public middleware, avoiding duplicate token verification and double rate-limit hits).
+  const publicAiMiddleware = [optionalVerifiedUser, guestAiLimiter, aiLimiter];
+  const protectedAiMiddleware = [aiLimiter, requireVerifiedUser];
 
-  // 1. Symptom Checker
-  aiRouter.post("/symptoms", defaultJson, async (req, res) => {
+  // 1. Symptom Checker (public educational tool)
+  app.post("/api/symptoms", ...publicAiMiddleware, publicJson, async (req: AuthenticatedRequest, res) => {
     const parsedBody = symptomsBodySchema.safeParse(req.body);
     if (!parsedBody.success) {
       return res.status(400).json({ error: formatZodError(parsedBody.error) });
+    }
+
+    if (!req.auth && parsedBody.data.profileContext != null) {
+      return res.status(400).json({
+        error: "Personal profile context requires a signed-in, verified account.",
+      });
     }
 
     const ai = getGeminiClient();
@@ -281,7 +335,9 @@ export function createApp() {
     }
 
     const symptoms = stripControlChars(parsedBody.data.symptoms, true);
-    const profileContext = safeFormatProfileContext(parsedBody.data.profileContext);
+    const profileContext = req.auth
+      ? safeFormatProfileContext(parsedBody.data.profileContext)
+      : "";
     const localEmergencyWarning = detectEmergencyKeywords(symptoms);
 
     try {
@@ -298,36 +354,40 @@ Important rules:
 5. Keep riskLevel strictly as one of: "Low", "Medium", or "High".
       `.trim();
 
-      const interaction = await ai.interactions.create({
-        model: "gemini-helium",
-        input: prompt,
-        store: false,
-        response_format: {
-          type: "text",
-          mime_type: "application/json",
-          schema: {
-            type: "object",
-            properties: {
-              emergencyWarning: { type: "string" },
-              conditions: {
-                type: "array",
-                items: {
-                  type: "object",
-                  properties: {
-                    condition: { type: "string" },
-                    description: { type: "string" },
-                    riskLevel: { type: "string", enum: ["Low", "Medium", "High"] },
-                    basicAdvice: { type: "string" },
-                    whenToSeeDoctor: { type: "string" },
+      const interaction = await withTimeout(
+        ai.interactions.create({
+          model: "gemini-helium",
+          input: prompt,
+          store: false,
+          response_format: {
+            type: "text",
+            mime_type: "application/json",
+            schema: {
+              type: "object",
+              properties: {
+                emergencyWarning: { type: "string" },
+                conditions: {
+                  type: "array",
+                  items: {
+                    type: "object",
+                    properties: {
+                      condition: { type: "string" },
+                      description: { type: "string" },
+                      riskLevel: { type: "string", enum: ["Low", "Medium", "High"] },
+                      basicAdvice: { type: "string" },
+                      whenToSeeDoctor: { type: "string" },
+                    },
+                    required: ["condition", "description", "riskLevel", "basicAdvice", "whenToSeeDoctor"],
                   },
-                  required: ["condition", "description", "riskLevel", "basicAdvice", "whenToSeeDoctor"],
                 },
               },
+              required: ["emergencyWarning", "conditions"],
             },
-            required: ["emergencyWarning", "conditions"],
           },
-        },
-      });
+        }),
+        GEMINI_TIMEOUT_MS,
+        "Symptom check timed out."
+      );
 
       const parsed = safeParseJsonObject(interaction.output_text || "{}");
       if (!parsed) {
@@ -362,8 +422,8 @@ Important rules:
     }
   });
 
-  // 2. Medicine Information
-  aiRouter.post("/medicine", defaultJson, async (req, res) => {
+  // 2. Medicine Information (public educational tool)
+  app.post("/api/medicine", ...publicAiMiddleware, publicJson, async (req, res) => {
     const parsedBody = medicineBodySchema.safeParse(req.body);
     if (!parsedBody.success) {
       return res.status(400).json({ error: formatZodError(parsedBody.error) });
@@ -395,11 +455,15 @@ Safety rules:
 - Format cleanly in Markdown.
       `.trim();
 
-      const interaction = await ai.interactions.create({
-        model: "gemini-helium",
-        input: prompt,
-        store: false,
-      });
+      const interaction = await withTimeout(
+        ai.interactions.create({
+          model: "gemini-helium",
+          input: prompt,
+          store: false,
+        }),
+        GEMINI_TIMEOUT_MS,
+        "Medicine lookup timed out."
+      );
 
       return res.json({ text: interaction.output_text || "No information found." });
     } catch (err: any) {
@@ -407,11 +471,17 @@ Safety rules:
     }
   });
 
-  // 3. Multilingual Health Assistant Chat
-  aiRouter.post("/chat", defaultJson, async (req, res) => {
+  // 3. Multilingual Health Assistant Chat (public educational tool)
+  app.post("/api/chat", ...publicAiMiddleware, publicJson, async (req: AuthenticatedRequest, res) => {
     const parsedBody = chatBodySchema.safeParse(req.body);
     if (!parsedBody.success) {
       return res.status(400).json({ error: formatZodError(parsedBody.error) });
+    }
+
+    if (!req.auth && parsedBody.data.profileContext != null) {
+      return res.status(400).json({
+        error: "Personal profile context requires a signed-in, verified account.",
+      });
     }
 
     const normalized = parsedBody.data.contents
@@ -440,7 +510,10 @@ Safety rules:
 
     const langCode = parsedBody.data.language;
     const languageName = LANGUAGE_LABELS[langCode];
-    const profileContext = safeFormatProfileContext(parsedBody.data.profileContext);
+    // Only apply personal profile context for verified authenticated users
+    const profileContext = req.auth
+      ? safeFormatProfileContext(parsedBody.data.profileContext)
+      : "";
     const lastUserText = [...normalized].reverse().find((m) => m.role === "user")?.text || "";
     const emergencyAlert = detectEmergencyKeywords(lastUserText);
 
@@ -467,12 +540,16 @@ Rules:
           : { type: "model_output" as const, content: [{ type: "text" as const, text: m.text }] }
       );
 
-      const interaction = await ai.interactions.create({
-        model: "gemini-helium",
-        input: inputSteps,
-        system_instruction: systemInstruction,
-        store: false,
-      });
+      const interaction = await withTimeout(
+        ai.interactions.create({
+          model: "gemini-helium",
+          input: inputSteps,
+          system_instruction: systemInstruction,
+          store: false,
+        }),
+        GEMINI_TIMEOUT_MS,
+        "Assistant chat timed out."
+      );
 
       return res.json({
         text: interaction.output_text || "I apologize, but I'm unable to process that request right now.",
@@ -483,8 +560,8 @@ Rules:
     }
   });
 
-  // 4. AI Medical Report Analyzer (transient in-memory processing only)
-  aiRouter.post("/report-analyze", reportJson, async (req, res) => {
+  // 4. AI Medical Report Analyzer (PROTECTED: verified users only, transient in-memory processing)
+  app.post("/api/report-analyze", ...protectedAiMiddleware, reportJson, async (req, res) => {
     const parsedBody = reportAnalyzeBodySchema.safeParse(req.body);
     if (!parsedBody.success) {
       return res.status(400).json({ error: formatZodError(parsedBody.error) });
@@ -519,58 +596,62 @@ CRITICAL SAFETY RULES:
 8. Provide a clear medical disclaimer.
       `.trim();
 
-      const interaction = await ai.interactions.create({
-        model: "gemini-helium",
-        input: [
-          isPdf
-            ? { type: "document" as const, mime_type: "application/pdf", data: compactBase64 }
-            : {
-              type: "image" as const,
-              mime_type: fileCheck.normalizedMime as "image/jpeg" | "image/png",
-              data: compactBase64,
-            },
-          { type: "text" as const, text: prompt },
-        ],
-        store: false,
-        response_format: {
-          type: "text",
-          mime_type: "application/json",
-          schema: {
-            type: "object",
-            properties: {
-              title: { type: "string" },
-              reportType: { type: "string" },
-              reportDate: { type: "string" },
-              imageQualityNote: { type: "string" },
-              summary: { type: "string" },
-              disclaimer: { type: "string" },
-              results: {
-                type: "array",
-                items: {
-                  type: "object",
-                  properties: {
-                    testName: { type: "string" },
-                    value: { type: "string" },
-                    unit: { type: "string" },
-                    referenceRange: { type: "string" },
-                    status: {
-                      type: "string",
-                      enum: ["within_range", "below_range", "above_range", "unable_to_determine"],
+      const interaction = await withTimeout(
+        ai.interactions.create({
+          model: "gemini-helium",
+          input: [
+            isPdf
+              ? { type: "document" as const, mime_type: "application/pdf", data: compactBase64 }
+              : {
+                type: "image" as const,
+                mime_type: fileCheck.normalizedMime as "image/jpeg" | "image/png",
+                data: compactBase64,
+              },
+            { type: "text" as const, text: prompt },
+          ],
+          store: false,
+          response_format: {
+            type: "text",
+            mime_type: "application/json",
+            schema: {
+              type: "object",
+              properties: {
+                title: { type: "string" },
+                reportType: { type: "string" },
+                reportDate: { type: "string" },
+                imageQualityNote: { type: "string" },
+                summary: { type: "string" },
+                disclaimer: { type: "string" },
+                results: {
+                  type: "array",
+                  items: {
+                    type: "object",
+                    properties: {
+                      testName: { type: "string" },
+                      value: { type: "string" },
+                      unit: { type: "string" },
+                      referenceRange: { type: "string" },
+                      status: {
+                        type: "string",
+                        enum: ["within_range", "below_range", "above_range", "unable_to_determine"],
+                      },
+                      explanation: { type: "string" },
                     },
-                    explanation: { type: "string" },
+                    required: ["testName", "value", "unit", "referenceRange", "status", "explanation"],
                   },
-                  required: ["testName", "value", "unit", "referenceRange", "status", "explanation"],
+                },
+                doctorQuestions: {
+                  type: "array",
+                  items: { type: "string" },
                 },
               },
-              doctorQuestions: {
-                type: "array",
-                items: { type: "string" },
-              },
+              required: ["title", "reportType", "reportDate", "imageQualityNote", "summary", "disclaimer", "results", "doctorQuestions"],
             },
-            required: ["title", "reportType", "reportDate", "imageQualityNote", "summary", "disclaimer", "results", "doctorQuestions"],
           },
-        },
-      });
+        }),
+        GEMINI_REPORT_TIMEOUT_MS,
+        "Medical report analysis timed out."
+      );
 
       const parsed = safeParseJsonObject(interaction.output_text || "{}");
       if (!parsed) {
@@ -624,8 +705,8 @@ CRITICAL SAFETY RULES:
     }
   });
 
-  // 5. Personalized AI Health Insights (strictly validated aggregate stats only)
-  aiRouter.post("/insights", defaultJson, async (req, res) => {
+  // 5. Personalized AI Health Insights (PROTECTED: verified users only)
+  app.post("/api/insights", ...protectedAiMiddleware, defaultJson, async (req, res) => {
     const parsedBody = insightsBodySchema.safeParse(req.body);
     if (!parsedBody.success) {
       return res.status(400).json({ error: formatZodError(parsedBody.error) });
@@ -654,24 +735,28 @@ ${wrapUntrustedData("wellness_stats", summaryText)}
 Return a warm 2-sentence overview, 2-3 factual highlights grounded strictly in the provided numbers, and 3 gentle everyday wellness suggestions. If a category has 0 logs, encourage logging it rather than inventing stats.
       `.trim();
 
-      const interaction = await ai.interactions.create({
-        model: "gemini-helium",
-        input: prompt,
-        store: false,
-        response_format: {
-          type: "text",
-          mime_type: "application/json",
-          schema: {
-            type: "object",
-            properties: {
-              summary: { type: "string" },
-              highlights: { type: "array", items: { type: "string" } },
-              suggestions: { type: "array", items: { type: "string" } },
+      const interaction = await withTimeout(
+        ai.interactions.create({
+          model: "gemini-helium",
+          input: prompt,
+          store: false,
+          response_format: {
+            type: "text",
+            mime_type: "application/json",
+            schema: {
+              type: "object",
+              properties: {
+                summary: { type: "string" },
+                highlights: { type: "array", items: { type: "string" } },
+                suggestions: { type: "array", items: { type: "string" } },
+              },
+              required: ["summary", "highlights", "suggestions"],
             },
-            required: ["summary", "highlights", "suggestions"],
           },
-        },
-      });
+        }),
+        GEMINI_TIMEOUT_MS,
+        "Health insights generation timed out."
+      );
 
       const parsed = safeParseJsonObject(interaction.output_text || "{}");
       if (!parsed) {
@@ -694,8 +779,8 @@ Return a warm 2-sentence overview, 2-3 factual highlights grounded strictly in t
     }
   });
 
-  // 6. Nearby Healthcare Services (Google Maps grounding)
-  aiRouter.post("/nearby", defaultJson, async (req, res) => {
+  // 6. Nearby Healthcare Services (public educational tool, Google Maps grounding)
+  app.post("/api/nearby", ...publicAiMiddleware, publicJson, async (req, res) => {
     const parsedBody = nearbyBodySchema.safeParse(req.body);
     if (!parsedBody.success) {
       return res.status(400).json({ error: formatZodError(parsedBody.error) });
@@ -715,18 +800,22 @@ Return a warm 2-sentence overview, 2-3 factual highlights grounded strictly in t
     }
 
     try {
-      const interaction = await ai.interactions.create({
-        model: "gemini-helium",
-        input: promptsByType[serviceType],
-        tools: [
-          {
-            type: "google_maps",
-            latitude,
-            longitude,
-          },
-        ],
-        store: false,
-      });
+      const interaction = await withTimeout(
+        ai.interactions.create({
+          model: "gemini-helium",
+          input: promptsByType[serviceType],
+          tools: [
+            {
+              type: "google_maps",
+              latitude,
+              longitude,
+            },
+          ],
+          store: false,
+        }),
+        GEMINI_TIMEOUT_MS,
+        "Nearby healthcare search timed out."
+      );
 
       const placesByUrl = new Map<string, { uri: string; title?: string; reviewSnippets: string[] }>();
 
@@ -798,9 +887,7 @@ Return a warm 2-sentence overview, 2-3 factual highlights grounded strictly in t
     }
   });
 
-  app.use("/api", aiRouter);
-
-  // Unknown API route handler
+  // Unknown API route handler (intentionally outside AI auth and rate-limit middleware)
   app.use("/api", (_req, res) => {
     res.status(404).json({ error: "API endpoint not found." });
   });

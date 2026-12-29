@@ -161,7 +161,7 @@ export default function App() {
 
     try {
       const payload: { symptoms: string; profileContext?: typeof profileContextObject } = { symptoms };
-      if (includeProfileContext && profileContextObject) {
+      if (authMode === 'authenticated' && includeProfileContext && profileContextObject) {
         payload.profileContext = profileContextObject;
       }
 
@@ -339,10 +339,6 @@ export default function App() {
           </div>
         )}
 
-        {authMode === 'unverified' && (activeTab === 'symptoms' || activeTab === 'assistant' || activeTab === 'nearby' || (activeTab === 'medicine' && medicineSubTab === 'info') || (activeTab === 'wellness' && wellnessSubTab === 'bmi')) && (
-          <EmailVerificationGate compact onOpenAccount={() => openAuthModal('verify')} />
-        )}
-
         {authMode === 'guest' && (activeTab === 'dashboard' || activeTab === 'myhealth') && (
           <div className="bg-indigo-50/80 border border-indigo-200/70 rounded-2xl p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-indigo-900 shadow-sm">
             <div className="flex items-center gap-2.5">
@@ -360,12 +356,12 @@ export default function App() {
           </div>
         )}
 
-        {authMode === 'guest' && (activeTab === 'symptoms' || activeTab === 'assistant' || activeTab === 'nearby' || (activeTab === 'medicine' && medicineSubTab === 'info') || (activeTab === 'myhealth' && myHealthSubTab === 'reports') || (activeTab === 'emergency' && emergencySubTab === 'hospitals')) && (
+        {authMode === 'guest' && activeTab === 'myhealth' && myHealthSubTab === 'reports' && (
           <div className="bg-amber-50/90 border border-amber-200 rounded-2xl p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-amber-900 shadow-sm">
             <div className="flex items-center gap-2.5">
               <ShieldAlert className="w-4 h-4 text-amber-600 shrink-0" />
               <span>
-                <strong>Verified account required for AI features.</strong> Guest Mode keeps all local tracking, calculators, first aid, and emergency tools available, but AI requests require signing in with a verified email.
+                <strong>Verified account required for Medical Report Analysis.</strong> General AI tools, tracking, calculators, first aid, and emergency services work in Guest Mode.
               </span>
             </div>
             <button

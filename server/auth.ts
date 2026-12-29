@@ -663,3 +663,33 @@ export async function requireVerifiedUser(
 ) {
   return createRequireVerifiedUser(getDefaultVerifier())(req, res, next);
 }
+
+/**
+ * Optional auth middleware for approved public AI endpoints.
+ * - If no Authorization header is sent, allows the request as a guest (`req.auth` remains undefined).
+ * - If an Authorization header IS sent, strictly verifies it as a verified Firebase ID token
+ *   so invalid/expired/unverified tokens are never silently accepted.
+ */
+export function createOptionalVerifiedUser(verifier: FirebaseTokenVerifier) {
+  const strict = createRequireVerifiedUser(verifier);
+  return async function optionalVerifiedUserMiddleware(
+    req: AuthenticatedRequest,
+    res: Response,
+    next: NextFunction
+  ) {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.trim()) {
+      req.auth = undefined;
+      return next();
+    }
+    return strict(req, res, next);
+  };
+}
+
+export async function optionalVerifiedUser(
+  req: AuthenticatedRequest,
+  res: Response,
+  next: NextFunction
+) {
+  return createOptionalVerifiedUser(getDefaultVerifier())(req, res, next);
+}
