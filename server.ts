@@ -2,13 +2,14 @@ import dotenv from "dotenv";
 dotenv.config({ path: ".env.local" });
 dotenv.config();
 
+import crypto from "crypto";
 import fs from "fs";
 import path from "path";
 import express from "express";
 import cors from "cors";
 import helmet from "helmet";
 import rateLimit from "express-rate-limit";
-import { GoogleGenAI } from "@google/genai";
+import { GoogleGenAI, ThinkingLevel } from "@google/genai";
 import {
   getAuthConfigStatus,
   optionalVerifiedUser,
@@ -1021,6 +1022,153 @@ Return a warm 2-sentence overview, 2-3 factual highlights grounded strictly in t
         `An error occurred while fetching nearby ${serviceType}.`
       );
     }
+  });
+
+  // Dedicated tight rate limit for temporary internal Gemini diagnostic endpoint
+  const diagnosticLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max: 10,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { error: "Too many diagnostic requests. Please try again later." },
+  });
+
+  // TEMPORARY internal diagnostic endpoint: strictly protected by GEMINI_DIAGNOSTIC_TOKEN.
+  // Remove after Gemini Helium connectivity root cause is confirmed.
+  app.post("/api/internal/gemini-diagnostic", diagnosticLimiter, async (req, res) => {
+    const expectedToken = process.env.GEMINI_DIAGNOSTIC_TOKEN?.trim() || "";
+    const authHeader = req.headers.authorization || "";
+    const providedToken = authHeader.startsWith("Bearer ")
+      ? authHeader.slice("Bearer ".length).trim()
+      : "";
+
+    const expectedDigest = crypto.createHash("sha256").update(expectedToken).digest();
+    const providedDigest = crypto.createHash("sha256").update(providedToken).digest();
+    const isAuthorized =
+      expectedToken.length >= 16 &&
+      providedToken.length > 0 &&
+      crypto.timingSafeEqual(expectedDigest, providedDigest);
+
+    if (!isAuthorized) {
+      return res.status(401).json({ error: "Unauthorized." });
+    }
+
+    const ai = getGeminiClient();
+    const apiKey = process.env.GEMINI_API_KEY?.trim() || "";
+    if (!ai || !apiKey) {
+      return res.status(503).json({ error: MISSING_KEY_ERROR });
+    }
+
+    const DIAG_MODEL = "gemini-helium";
+    const DIAG_PROMPT = "Reply with exactly OK";
+    const DIAG_TIMEOUT_MS = 20_000;
+
+    const sanitizeError = (raw: unknown): string => {
+      let msg = String(raw ?? "");
+      if (apiKey) msg = msg.replaceAll(apiKey, "[REDACTED]");
+      if (expectedToken) msg = msg.replaceAll(expectedToken, "[REDACTED]");
+      msg = msg.replace(/AIza[0-9A-Za-z_-]{20,}/g, "[REDACTED_KEY]");
+      return msg.slice(0, 500);
+    };
+
+    const runSingleDiag = async (
+      testName: string,
+      fn: (signal: AbortSignal) => Promise<string | undefined>
+    ) => {
+      const startedAt = Date.now();
+      const controller = new AbortController();
+      let timedOut = false;
+      const timer = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, DIAG_TIMEOUT_MS);
+
+      try {
+        const text = await fn(controller.signal);
+        const durationMs = Date.now() - startedAt;
+        const result = {
+          test: testName,
+          responseReceived: true,
+          httpStatus: 200,
+          durationMs,
+          error: null as string | null,
+          outputPreview: String(text ?? "").trim().slice(0, 60),
+        };
+        console.info("[gemini-diag]", {
+          test: testName,
+          responseReceived: true,
+          httpStatus: 200,
+          durationMs,
+        });
+        return result;
+      } catch (err: unknown) {
+        const durationMs = Date.now() - startedAt;
+        const isAbort = timedOut || isAbortOrTimeoutError(err);
+        const httpStatus = isAbort ? 504 : extractSafeUpstreamStatus(err);
+        const errorMessage = sanitizeError(
+          isAbort
+            ? `Timed out after ${DIAG_TIMEOUT_MS}ms`
+            : (err as { message?: unknown })?.message || err
+        );
+        console.error("[gemini-diag]", {
+          test: testName,
+          responseReceived: false,
+          httpStatus,
+          durationMs,
+        });
+        return {
+          test: testName,
+          responseReceived: false,
+          httpStatus,
+          durationMs,
+          error: errorMessage,
+          outputPreview: null as string | null,
+        };
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+
+    const [testA, testB] = await Promise.all([
+      runSingleDiag("models.generateContent", async (signal) => {
+        const response = await ai.models.generateContent({
+          model: DIAG_MODEL,
+          contents: DIAG_PROMPT,
+          config: {
+            thinkingConfig: {
+              thinkingLevel: ThinkingLevel.MINIMAL,
+            },
+            abortSignal: signal,
+          },
+        });
+        return response.text;
+      }),
+      runSingleDiag("interactions.create", async (signal) => {
+        const interaction = (await ai.interactions.create(
+          {
+            model: DIAG_MODEL,
+            input: DIAG_PROMPT,
+            store: false,
+            automatic_continuation: false,
+            generation_config: {
+              thinking_level: "minimal",
+            },
+          } as any,
+          {
+            signal,
+            timeout_ms: DIAG_TIMEOUT_MS,
+            maxRetries: 0,
+          }
+        )) as any;
+        return interaction?.output_text;
+      }),
+    ]);
+
+    return res.json({
+      model: DIAG_MODEL,
+      timeoutMs: DIAG_TIMEOUT_MS,
+      tests: [testA, testB],
+    });
   });
 
   // Unknown API route handler (intentionally outside AI auth and rate-limit middleware)

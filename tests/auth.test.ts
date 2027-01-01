@@ -719,6 +719,51 @@ describe("Server health and protected AI endpoints", () => {
     assert.equal(remainingAfterFirst - remainingAfterSecond, 1);
   });
 
+  it("temporary /api/internal/gemini-diagnostic rejects missing, unset, or wrong tokens with 401", async () => {
+    const prevToken = process.env.GEMINI_DIAGNOSTIC_TOKEN;
+    const prevKey = process.env.GEMINI_API_KEY;
+    delete process.env.GEMINI_DIAGNOSTIC_TOKEN;
+    delete process.env.GEMINI_API_KEY;
+
+    try {
+      // Unset GEMINI_DIAGNOSTIC_TOKEN -> 401
+      const unsetRes = await fetch(`${baseUrl}/api/internal/gemini-diagnostic`, {
+        method: "POST",
+      });
+      assert.equal(unsetRes.status, 401);
+
+      // Configured token, missing header -> 401
+      process.env.GEMINI_DIAGNOSTIC_TOKEN = "test-diagnostic-token-123456";
+      const missingRes = await fetch(`${baseUrl}/api/internal/gemini-diagnostic`, {
+        method: "POST",
+      });
+      assert.equal(missingRes.status, 401);
+
+      // Configured token, wrong token -> 401
+      const wrongRes = await fetch(`${baseUrl}/api/internal/gemini-diagnostic`, {
+        method: "POST",
+        headers: { authorization: "Bearer wrong-token-123456" },
+      });
+      assert.equal(wrongRes.status, 401);
+
+      // Configured valid token without GEMINI_API_KEY -> 503 (proves auth gate passed)
+      const validNoKeyRes = await fetch(`${baseUrl}/api/internal/gemini-diagnostic`, {
+        method: "POST",
+        headers: { authorization: "Bearer test-diagnostic-token-123456" },
+      });
+      assert.equal(validNoKeyRes.status, 503);
+    } finally {
+      if (prevToken !== undefined) {
+        process.env.GEMINI_DIAGNOSTIC_TOKEN = prevToken;
+      } else {
+        delete process.env.GEMINI_DIAGNOSTIC_TOKEN;
+      }
+      if (prevKey !== undefined) {
+        process.env.GEMINI_API_KEY = prevKey;
+      }
+    }
+  });
+
   it("public AI endpoints return 503 safely when GEMINI_API_KEY is not configured", async () => {
     const prevKey = process.env.GEMINI_API_KEY;
     delete process.env.GEMINI_API_KEY;
