@@ -16,8 +16,36 @@ export const PUBLIC_GUEST_ENDPOINTS = new Set([
   '/api/nearby',
 ]);
 
-const DEFAULT_REQUEST_TIMEOUT_MS = 45_000;
-const REPORT_REQUEST_TIMEOUT_MS = 65_000;
+const DEFAULT_REQUEST_TIMEOUT_MS = 50_000;
+const REPORT_REQUEST_TIMEOUT_MS = 75_000;
+const WARMUP_TIMEOUT_MS = 15_000;
+
+let backendWarmUpStarted = false;
+
+/**
+ * Fires a single lightweight, non-blocking GET /api/health request on app load
+ * to wake a sleeping backend (e.g. Render free tier) before the user triggers AI.
+ */
+export function warmUpBackend(): void {
+  if (backendWarmUpStarted) return;
+  if (typeof window === 'undefined') return;
+  if (import.meta.env.PROD && !API_BASE_URL) return;
+
+  backendWarmUpStarted = true;
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), WARMUP_TIMEOUT_MS);
+
+  fetch(buildApiUrl('/api/health'), {
+    method: 'GET',
+    signal: controller.signal,
+  })
+    .catch(() => {
+      // Non-blocking warm-up: silently ignore network/wake-up errors.
+    })
+    .finally(() => {
+      window.clearTimeout(timer);
+    });
+}
 
 export class ApiError extends Error {
   status: number;

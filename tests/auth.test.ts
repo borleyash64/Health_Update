@@ -718,4 +718,32 @@ describe("Server health and protected AI endpoints", () => {
 
     assert.equal(remainingAfterFirst - remainingAfterSecond, 1);
   });
+
+  it("public AI endpoints return 503 safely when GEMINI_API_KEY is not configured", async () => {
+    const prevKey = process.env.GEMINI_API_KEY;
+    delete process.env.GEMINI_API_KEY;
+    try {
+      const cases = [
+        { path: "/api/symptoms", body: { symptoms: "mild headache" } },
+        { path: "/api/medicine", body: { medicineName: "paracetamol" } },
+        { path: "/api/chat", body: { contents: [{ role: "user", parts: [{ text: "hello" }] }] } },
+        { path: "/api/nearby", body: { serviceType: "hospitals", latitude: 19.076, longitude: 72.8777 } },
+      ];
+
+      for (const c of cases) {
+        const res = await fetch(`${baseUrl}${c.path}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(c.body),
+        });
+        assert.equal(res.status, 503, `Expected 503 on ${c.path} without key, got ${res.status}`);
+        const data = await res.json();
+        assert.equal(typeof data.error, "string");
+      }
+    } finally {
+      if (prevKey !== undefined) {
+        process.env.GEMINI_API_KEY = prevKey;
+      }
+    }
+  });
 });

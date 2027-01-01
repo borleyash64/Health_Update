@@ -47,7 +47,7 @@ import { MentalWellness } from './components/MentalWellness';
 import { EmergencyCenter } from './components/EmergencyCenter';
 import { AuthModal, AuthModalView } from './components/AuthModal';
 import { EmailVerificationGate } from './components/EmailVerificationGate';
-import { apiPostJson } from './lib/api';
+import { apiPostJson, warmUpBackend } from './lib/api';
 import { useHealthReminders } from './hooks/useHealthReminders';
 
 import { useHealthData } from './context/HealthDataContext';
@@ -105,6 +105,11 @@ export default function App() {
   const [includeProfileContext, setIncludeProfileContext] = useState<boolean>(true);
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  // Non-blocking wake-up ping so Render starts before the user submits an AI query.
+  useEffect(() => {
+    warmUpBackend();
+  }, []);
 
   // Immediately clear transient symptom results when signing out or switching accounts.
   useEffect(() => {

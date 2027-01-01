@@ -61,13 +61,34 @@ function getAllowedOrigins(): Set<string> {
   return origins;
 }
 
+const GEMINI_TIMEOUT_MS = 40_000;
+const GEMINI_REPORT_TIMEOUT_MS = 60_000;
+
+let cachedGeminiClient: GoogleGenAI | null = null;
+let cachedGeminiApiKey = "";
+
 function getGeminiClient(): GoogleGenAI | null {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
-  if (!apiKey) return null;
-  return new GoogleGenAI({
+  if (!apiKey) {
+    cachedGeminiClient = null;
+    cachedGeminiApiKey = "";
+    return null;
+  }
+  if (cachedGeminiClient && cachedGeminiApiKey === apiKey) {
+    return cachedGeminiClient;
+  }
+  cachedGeminiApiKey = apiKey;
+  cachedGeminiClient = new GoogleGenAI({
     apiKey,
-    httpOptions: { headers: { "User-Agent": "aistudio-build" } },
+    httpOptions: {
+      headers: { "User-Agent": "aistudio-build" },
+      timeout: GEMINI_REPORT_TIMEOUT_MS,
+      // Disable hidden 5-attempt exponential retry loop so 429/503 surface promptly
+      // instead of hanging until the 40s timeout turns them into a misleading 504.
+      retryOptions: { attempts: 1 },
+    },
   });
+  return cachedGeminiClient;
 }
 
 function stripJsonFences(raw: string): string {
@@ -165,50 +186,137 @@ function detectEmergencyKeywords(text: string): string {
   return "";
 }
 
-const GEMINI_TIMEOUT_MS = 40_000;
-const GEMINI_REPORT_TIMEOUT_MS = 60_000;
-
 class TimeoutError extends Error {
   readonly status = 504;
-  constructor(message: string) {
+  readonly timeoutMs: number;
+  constructor(message: string, timeoutMs: number) {
     super(message);
     this.name = "TimeoutError";
+    this.timeoutMs = timeoutMs;
   }
 }
 
-function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new TimeoutError(message)), timeoutMs);
-    promise.then(
-      (value) => {
-        clearTimeout(timer);
-        resolve(value);
-      },
-      (err) => {
-        clearTimeout(timer);
-        reject(err);
+function isAbortOrTimeoutError(err: unknown): boolean {
+  if (err instanceof TimeoutError) return true;
+  const e = err as { name?: string; code?: string; message?: string };
+  if (e?.name === "TimeoutError" || e?.name === "AbortError") return true;
+  if (e?.code === "ERR_ABORTED" || e?.code === "ETIMEDOUT") return true;
+  if (typeof e?.message === "string" && /abort(ed)?|timed?\s*out/i.test(e.message)) {
+    return true;
+  }
+  return false;
+}
+
+function extractSafeUpstreamStatus(err: unknown): number {
+  const e = err as { status?: unknown; statusCode?: unknown; response?: { status?: unknown } };
+  if (typeof e?.status === "number") return e.status;
+  if (typeof e?.statusCode === "number") return e.statusCode;
+  if (typeof e?.response?.status === "number") return e.response.status;
+  return 500;
+}
+
+function logAiDiagnostic(details: {
+  endpoint: string;
+  durationMs: number;
+  status: number;
+  outcome: "ok" | "timeout" | "rate_limited" | "service_unavailable" | "error";
+  retryAfter?: string | null;
+}) {
+  // Safe diagnostic metadata only: never log API keys, prompts, symptoms, files, or PII.
+  const payload: Record<string, unknown> = {
+    endpoint: details.endpoint,
+    durationMs: details.durationMs,
+    status: details.status,
+    outcome: details.outcome,
+  };
+  if (details.retryAfter) {
+    payload.retryAfter = details.retryAfter;
+  }
+  if (details.outcome === "ok") {
+    console.info("[ai-diag]", payload);
+  } else {
+    console.error("[ai-diag]", payload);
+  }
+}
+
+async function runGeminiInteraction(
+  ai: GoogleGenAI,
+  endpoint: string,
+  params: Parameters<GoogleGenAI["interactions"]["create"]>[0],
+  timeoutMs: number,
+  timeoutMessage: string
+): Promise<Awaited<ReturnType<GoogleGenAI["interactions"]["create"]>>> {
+  const startedAt = Date.now();
+  const controller = new AbortController();
+  let timedOut = false;
+
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+
+  try {
+    const result = await ai.interactions.create(
+      params as any,
+      {
+        signal: controller.signal,
+        timeout_ms: timeoutMs,
+        maxRetries: 0,
       }
     );
-  });
+    logAiDiagnostic({
+      endpoint,
+      durationMs: Date.now() - startedAt,
+      status: 200,
+      outcome: "ok",
+    });
+    return result as Awaited<ReturnType<GoogleGenAI["interactions"]["create"]>>;
+  } catch (err: unknown) {
+    const durationMs = Date.now() - startedAt;
+    if (timedOut || isAbortOrTimeoutError(err)) {
+      logAiDiagnostic({
+        endpoint,
+        durationMs,
+        status: 504,
+        outcome: "timeout",
+      });
+      throw new TimeoutError(timeoutMessage, timeoutMs);
+    }
+
+    const status = extractSafeUpstreamStatus(err);
+    const msg = String((err as { message?: unknown })?.message || "");
+    const headers = (err as { headers?: Record<string, string> })?.headers;
+    const retryAfter = headers?.["retry-after"] || headers?.["Retry-After"] || null;
+
+    if (status === 429 || msg.includes("RESOURCE_EXHAUSTED")) {
+      logAiDiagnostic({ endpoint, durationMs, status: 429, outcome: "rate_limited", retryAfter });
+    } else if (status === 503 || status === 403 || (status === 400 && msg.includes("API_KEY_INVALID"))) {
+      logAiDiagnostic({ endpoint, durationMs, status, outcome: "service_unavailable", retryAfter });
+    } else {
+      logAiDiagnostic({ endpoint, durationMs, status, outcome: "error" });
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function handleAiError(res: express.Response, err: any, publicFallbackMessage: string) {
-  if (err instanceof TimeoutError || err?.name === "TimeoutError") {
+  if (err instanceof TimeoutError || isAbortOrTimeoutError(err)) {
     return res.status(504).json({
       error: "The AI service took too long to respond. Please try again shortly.",
     });
   }
 
-  const status = typeof err?.status === "number" ? err.status : 500;
+  const status = extractSafeUpstreamStatus(err);
   const msg = String(err?.message || "");
-  console.error("[ai-error]", publicFallbackMessage, { status, message: msg.slice(0, 300) });
 
   if (status === 429 || msg.includes("RESOURCE_EXHAUSTED")) {
     return res.status(429).json({
       error: "AI service rate limit reached. Please wait a moment and try again.",
     });
   }
-  if (status === 403 || (status === 400 && msg.includes("API_KEY_INVALID"))) {
+  if (status === 503 || status === 403 || (status === 400 && msg.includes("API_KEY_INVALID"))) {
     return res.status(503).json({
       error: "AI service is temporarily unavailable due to a server configuration issue.",
     });
@@ -354,11 +462,14 @@ Important rules:
 5. Keep riskLevel strictly as one of: "Low", "Medium", or "High".
       `.trim();
 
-      const interaction = await withTimeout(
-        ai.interactions.create({
+      const interaction = (await runGeminiInteraction(
+        ai,
+        "/api/symptoms",
+        {
           model: "gemini-helium",
           input: prompt,
           store: false,
+          automatic_continuation: false,
           response_format: {
             type: "text",
             mime_type: "application/json",
@@ -384,10 +495,10 @@ Important rules:
               required: ["emergencyWarning", "conditions"],
             },
           },
-        }),
+        },
         GEMINI_TIMEOUT_MS,
         "Symptom check timed out."
-      );
+      )) as any;
 
       const parsed = safeParseJsonObject(interaction.output_text || "{}");
       if (!parsed) {
@@ -455,15 +566,18 @@ Safety rules:
 - Format cleanly in Markdown.
       `.trim();
 
-      const interaction = await withTimeout(
-        ai.interactions.create({
+      const interaction = (await runGeminiInteraction(
+        ai,
+        "/api/medicine",
+        {
           model: "gemini-helium",
           input: prompt,
           store: false,
-        }),
+          automatic_continuation: false,
+        },
         GEMINI_TIMEOUT_MS,
         "Medicine lookup timed out."
-      );
+      )) as any;
 
       return res.json({ text: interaction.output_text || "No information found." });
     } catch (err: any) {
@@ -540,16 +654,19 @@ Rules:
           : { type: "model_output" as const, content: [{ type: "text" as const, text: m.text }] }
       );
 
-      const interaction = await withTimeout(
-        ai.interactions.create({
+      const interaction = (await runGeminiInteraction(
+        ai,
+        "/api/chat",
+        {
           model: "gemini-helium",
           input: inputSteps,
           system_instruction: systemInstruction,
           store: false,
-        }),
+          automatic_continuation: false,
+        },
         GEMINI_TIMEOUT_MS,
         "Assistant chat timed out."
-      );
+      )) as any;
 
       return res.json({
         text: interaction.output_text || "I apologize, but I'm unable to process that request right now.",
@@ -596,8 +713,10 @@ CRITICAL SAFETY RULES:
 8. Provide a clear medical disclaimer.
       `.trim();
 
-      const interaction = await withTimeout(
-        ai.interactions.create({
+      const interaction = (await runGeminiInteraction(
+        ai,
+        "/api/report-analyze",
+        {
           model: "gemini-helium",
           input: [
             isPdf
@@ -648,10 +767,10 @@ CRITICAL SAFETY RULES:
               required: ["title", "reportType", "reportDate", "imageQualityNote", "summary", "disclaimer", "results", "doctorQuestions"],
             },
           },
-        }),
+        },
         GEMINI_REPORT_TIMEOUT_MS,
         "Medical report analysis timed out."
-      );
+      )) as any;
 
       const parsed = safeParseJsonObject(interaction.output_text || "{}");
       if (!parsed) {
@@ -735,11 +854,14 @@ ${wrapUntrustedData("wellness_stats", summaryText)}
 Return a warm 2-sentence overview, 2-3 factual highlights grounded strictly in the provided numbers, and 3 gentle everyday wellness suggestions. If a category has 0 logs, encourage logging it rather than inventing stats.
       `.trim();
 
-      const interaction = await withTimeout(
-        ai.interactions.create({
+      const interaction = (await runGeminiInteraction(
+        ai,
+        "/api/insights",
+        {
           model: "gemini-helium",
           input: prompt,
           store: false,
+          automatic_continuation: false,
           response_format: {
             type: "text",
             mime_type: "application/json",
@@ -753,10 +875,10 @@ Return a warm 2-sentence overview, 2-3 factual highlights grounded strictly in t
               required: ["summary", "highlights", "suggestions"],
             },
           },
-        }),
+        },
         GEMINI_TIMEOUT_MS,
         "Health insights generation timed out."
-      );
+      )) as any;
 
       const parsed = safeParseJsonObject(interaction.output_text || "{}");
       if (!parsed) {
@@ -800,8 +922,10 @@ Return a warm 2-sentence overview, 2-3 factual highlights grounded strictly in t
     }
 
     try {
-      const interaction = await withTimeout(
-        ai.interactions.create({
+      const interaction = (await runGeminiInteraction(
+        ai,
+        "/api/nearby",
+        {
           model: "gemini-helium",
           input: promptsByType[serviceType],
           tools: [
@@ -812,10 +936,10 @@ Return a warm 2-sentence overview, 2-3 factual highlights grounded strictly in t
             },
           ],
           store: false,
-        }),
+        },
         GEMINI_TIMEOUT_MS,
         "Nearby healthcare search timed out."
-      );
+      )) as any;
 
       const placesByUrl = new Map<string, { uri: string; title?: string; reviewSnippets: string[] }>();
 
