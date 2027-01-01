@@ -470,6 +470,9 @@ Important rules:
           input: prompt,
           store: false,
           automatic_continuation: false,
+          generation_config: {
+            thinking_level: "minimal",
+          },
           response_format: {
             type: "text",
             mime_type: "application/json",
@@ -574,6 +577,9 @@ Safety rules:
           input: prompt,
           store: false,
           automatic_continuation: false,
+          generation_config: {
+            thinking_level: "minimal",
+          },
         },
         GEMINI_TIMEOUT_MS,
         "Medicine lookup timed out."
@@ -663,6 +669,9 @@ Rules:
           system_instruction: systemInstruction,
           store: false,
           automatic_continuation: false,
+          generation_config: {
+            thinking_level: "minimal",
+          },
         },
         GEMINI_TIMEOUT_MS,
         "Assistant chat timed out."
@@ -862,6 +871,9 @@ Return a warm 2-sentence overview, 2-3 factual highlights grounded strictly in t
           input: prompt,
           store: false,
           automatic_continuation: false,
+          generation_config: {
+            thinking_level: "minimal",
+          },
           response_format: {
             type: "text",
             mime_type: "application/json",
