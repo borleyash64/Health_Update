@@ -9,7 +9,7 @@ import express from "express";
 import cors from "cors";
 import helmet from "helmet";
 import rateLimit from "express-rate-limit";
-import { GoogleGenAI, ThinkingLevel } from "@google/genai";
+import { GoogleGenAI, ThinkingLevel, type GenerateContentParameters, type GenerateContentResponse } from "@google/genai";
 import {
   getAuthConfigStatus,
   optionalVerifiedUser,
@@ -240,13 +240,13 @@ function logAiDiagnostic(details: {
   }
 }
 
-async function runGeminiInteraction(
+async function runGeminiGenerateContent(
   ai: GoogleGenAI,
   endpoint: string,
-  params: Parameters<GoogleGenAI["interactions"]["create"]>[0],
+  params: GenerateContentParameters,
   timeoutMs: number,
   timeoutMessage: string
-): Promise<Awaited<ReturnType<GoogleGenAI["interactions"]["create"]>>> {
+): Promise<GenerateContentResponse> {
   const startedAt = Date.now();
   const controller = new AbortController();
   let timedOut = false;
@@ -257,21 +257,25 @@ async function runGeminiInteraction(
   }, timeoutMs);
 
   try {
-    const result = await ai.interactions.create(
-      params as any,
-      {
-        signal: controller.signal,
-        timeout_ms: timeoutMs,
-        maxRetries: 0,
-      }
-    );
+    const result = await ai.models.generateContent({
+      ...params,
+      config: {
+        ...params.config,
+        abortSignal: controller.signal,
+        httpOptions: {
+          ...params.config?.httpOptions,
+          timeout: timeoutMs,
+          retryOptions: { attempts: 1 },
+        },
+      },
+    });
     logAiDiagnostic({
       endpoint,
       durationMs: Date.now() - startedAt,
       status: 200,
       outcome: "ok",
     });
-    return result as Awaited<ReturnType<GoogleGenAI["interactions"]["create"]>>;
+    return result;
   } catch (err: unknown) {
     const durationMs = Date.now() - startedAt;
     if (timedOut || isAbortOrTimeoutError(err)) {
@@ -300,6 +304,47 @@ async function runGeminiInteraction(
   } finally {
     clearTimeout(timer);
   }
+}
+
+export function extractNearbyPlacesFromResponse(
+  response: GenerateContentResponse
+): Array<{ uri: string; title?: string; reviewSnippets: string[] }> {
+  const placesByUrl = new Map<string, { uri: string; title?: string; reviewSnippets: string[] }>();
+  const chunks = response.candidates?.[0]?.groundingMetadata?.groundingChunks ?? [];
+
+  for (const chunk of chunks) {
+    if (chunk.maps) {
+      const safeUrl = safeHttpUrl(chunk.maps.uri);
+      if (safeUrl && !placesByUrl.has(safeUrl)) {
+        const rawSnippets =
+          chunk.maps.placeAnswerSources?.reviewSnippets ??
+          chunk.maps.placeAnswerSources?.reviewSnippet ??
+          [];
+        const snippets = Array.isArray(rawSnippets)
+          ? rawSnippets
+            .map((s) => (typeof s?.title === "string" ? s.title : typeof s?.review === "string" ? s.review : ""))
+            .filter(Boolean)
+            .slice(0, 3)
+          : [];
+        placesByUrl.set(safeUrl, {
+          uri: safeUrl,
+          title: String(chunk.maps.title || "Healthcare Location").slice(0, 160),
+          reviewSnippets: snippets,
+        });
+      }
+    } else if (chunk.web) {
+      const safeUrl = safeHttpUrl(chunk.web.uri);
+      if (safeUrl && !placesByUrl.has(safeUrl)) {
+        placesByUrl.set(safeUrl, {
+          uri: safeUrl,
+          title: String(chunk.web.title || "Healthcare Location").slice(0, 160),
+          reviewSnippets: [],
+        });
+      }
+    }
+  }
+
+  return Array.from(placesByUrl.values());
 }
 
 function handleAiError(res: express.Response, err: any, publicFallbackMessage: string) {
@@ -463,21 +508,18 @@ Important rules:
 5. Keep riskLevel strictly as one of: "Low", "Medium", or "High".
       `.trim();
 
-      const interaction = (await runGeminiInteraction(
+      const response = await runGeminiGenerateContent(
         ai,
         "/api/symptoms",
         {
           model: "gemini-helium",
-          input: prompt,
-          store: false,
-          automatic_continuation: false,
-          generation_config: {
-            thinking_level: "minimal",
-          },
-          response_format: {
-            type: "text",
-            mime_type: "application/json",
-            schema: {
+          contents: prompt,
+          config: {
+            thinkingConfig: {
+              thinkingLevel: ThinkingLevel.MINIMAL,
+            },
+            responseMimeType: "application/json",
+            responseJsonSchema: {
               type: "object",
               properties: {
                 emergencyWarning: { type: "string" },
@@ -502,9 +544,9 @@ Important rules:
         },
         GEMINI_TIMEOUT_MS,
         "Symptom check timed out."
-      )) as any;
+      );
 
-      const parsed = safeParseJsonObject(interaction.output_text || "{}");
+      const parsed = safeParseJsonObject(response.text || "{}");
       if (!parsed) {
         return res.status(502).json({
           error: "Received an unreadable response from the AI service. Please try again.",
@@ -570,23 +612,23 @@ Safety rules:
 - Format cleanly in Markdown.
       `.trim();
 
-      const interaction = (await runGeminiInteraction(
+      const response = await runGeminiGenerateContent(
         ai,
         "/api/medicine",
         {
           model: "gemini-helium",
-          input: prompt,
-          store: false,
-          automatic_continuation: false,
-          generation_config: {
-            thinking_level: "minimal",
+          contents: prompt,
+          config: {
+            thinkingConfig: {
+              thinkingLevel: ThinkingLevel.MINIMAL,
+            },
           },
         },
         GEMINI_TIMEOUT_MS,
         "Medicine lookup timed out."
-      )) as any;
+      );
 
-      return res.json({ text: interaction.output_text || "No information found." });
+      return res.json({ text: response.text || "No information found." });
     } catch (err: any) {
       return handleAiError(res, err, "An error occurred while fetching medicine information.");
     }
@@ -655,31 +697,30 @@ Rules:
     `.trim();
 
     try {
-      const inputSteps = normalized.map((m) =>
-        m.role === "user"
-          ? { type: "user_input" as const, content: [{ type: "text" as const, text: m.text }] }
-          : { type: "model_output" as const, content: [{ type: "text" as const, text: m.text }] }
-      );
+      const contents = normalized.map((m) => ({
+        role: m.role,
+        parts: [{ text: m.text }],
+      }));
 
-      const interaction = (await runGeminiInteraction(
+      const response = await runGeminiGenerateContent(
         ai,
         "/api/chat",
         {
           model: "gemini-helium",
-          input: inputSteps,
-          system_instruction: systemInstruction,
-          store: false,
-          automatic_continuation: false,
-          generation_config: {
-            thinking_level: "minimal",
+          contents,
+          config: {
+            systemInstruction,
+            thinkingConfig: {
+              thinkingLevel: ThinkingLevel.MINIMAL,
+            },
           },
         },
         GEMINI_TIMEOUT_MS,
         "Assistant chat timed out."
-      )) as any;
+      );
 
       return res.json({
-        text: interaction.output_text || "I apologize, but I'm unable to process that request right now.",
+        text: response.text || "I apologize, but I'm unable to process that request right now.",
         emergencyAlert,
       });
     } catch (err: any) {
@@ -705,7 +746,6 @@ Rules:
       return res.status(503).json({ error: MISSING_KEY_ERROR });
     }
 
-    const isPdf = fileCheck.normalizedMime === "application/pdf";
     const compactBase64 = parsedBody.data.base64Data.replace(/\s+/g, "");
 
     try {
@@ -723,26 +763,23 @@ CRITICAL SAFETY RULES:
 8. Provide a clear medical disclaimer.
       `.trim();
 
-      const interaction = (await runGeminiInteraction(
+      const response = await runGeminiGenerateContent(
         ai,
         "/api/report-analyze",
         {
           model: "gemini-helium",
-          input: [
-            isPdf
-              ? { type: "document" as const, mime_type: "application/pdf", data: compactBase64 }
-              : {
-                type: "image" as const,
-                mime_type: fileCheck.normalizedMime as "image/jpeg" | "image/png",
+          contents: [
+            {
+              inlineData: {
+                mimeType: fileCheck.normalizedMime,
                 data: compactBase64,
               },
-            { type: "text" as const, text: prompt },
+            },
+            { text: prompt },
           ],
-          store: false,
-          response_format: {
-            type: "text",
-            mime_type: "application/json",
-            schema: {
+          config: {
+            responseMimeType: "application/json",
+            responseJsonSchema: {
               type: "object",
               properties: {
                 title: { type: "string" },
@@ -780,9 +817,9 @@ CRITICAL SAFETY RULES:
         },
         GEMINI_REPORT_TIMEOUT_MS,
         "Medical report analysis timed out."
-      )) as any;
+      );
 
-      const parsed = safeParseJsonObject(interaction.output_text || "{}");
+      const parsed = safeParseJsonObject(response.text || "{}");
       if (!parsed) {
         return res.status(502).json({
           error: "Could not parse the extracted report summary. Please try a clearer image or PDF.",
@@ -864,21 +901,18 @@ ${wrapUntrustedData("wellness_stats", summaryText)}
 Return a warm 2-sentence overview, 2-3 factual highlights grounded strictly in the provided numbers, and 3 gentle everyday wellness suggestions. If a category has 0 logs, encourage logging it rather than inventing stats.
       `.trim();
 
-      const interaction = (await runGeminiInteraction(
+      const response = await runGeminiGenerateContent(
         ai,
         "/api/insights",
         {
           model: "gemini-helium",
-          input: prompt,
-          store: false,
-          automatic_continuation: false,
-          generation_config: {
-            thinking_level: "minimal",
-          },
-          response_format: {
-            type: "text",
-            mime_type: "application/json",
-            schema: {
+          contents: prompt,
+          config: {
+            thinkingConfig: {
+              thinkingLevel: ThinkingLevel.MINIMAL,
+            },
+            responseMimeType: "application/json",
+            responseJsonSchema: {
               type: "object",
               properties: {
                 summary: { type: "string" },
@@ -891,9 +925,9 @@ Return a warm 2-sentence overview, 2-3 factual highlights grounded strictly in t
         },
         GEMINI_TIMEOUT_MS,
         "Health insights generation timed out."
-      )) as any;
+      );
 
-      const parsed = safeParseJsonObject(interaction.output_text || "{}");
+      const parsed = safeParseJsonObject(response.text || "{}");
       if (!parsed) {
         return res.status(502).json({
           error: "Received an unreadable response while generating insights. Please try again.",
@@ -935,85 +969,28 @@ Return a warm 2-sentence overview, 2-3 factual highlights grounded strictly in t
     }
 
     try {
-      const interaction = (await runGeminiInteraction(
+      const response = await runGeminiGenerateContent(
         ai,
         "/api/nearby",
         {
           model: "gemini-helium",
-          input: promptsByType[serviceType],
-          tools: [
-            {
-              type: "google_maps",
-              latitude,
-              longitude,
+          contents: promptsByType[serviceType],
+          config: {
+            tools: [{ googleMaps: {} }],
+            toolConfig: {
+              retrievalConfig: {
+                latLng: { latitude, longitude },
+              },
             },
-          ],
-          store: false,
+          },
         },
         GEMINI_TIMEOUT_MS,
         "Nearby healthcare search timed out."
-      )) as any;
-
-      const placesByUrl = new Map<string, { uri: string; title?: string; reviewSnippets: string[] }>();
-
-      for (const step of interaction.steps ?? []) {
-        if (step.type === "google_maps_result") {
-          for (const resultItem of step.result ?? []) {
-            for (const place of resultItem.places ?? []) {
-              const safeUrl = safeHttpUrl(place?.url);
-              if (safeUrl && !placesByUrl.has(safeUrl)) {
-                const snippets = Array.isArray(place.review_snippets)
-                  ? place.review_snippets
-                    .map((s: any) => (typeof s === "string" ? s : s?.text || ""))
-                    .filter(Boolean)
-                    .slice(0, 3)
-                  : [];
-                placesByUrl.set(safeUrl, {
-                  uri: safeUrl,
-                  title: String(place.name || "Healthcare Location").slice(0, 160),
-                  reviewSnippets: snippets,
-                });
-              }
-            }
-          }
-        } else if (step.type === "model_output") {
-          for (const block of step.content ?? []) {
-            if (block.type === "text") {
-              for (const ann of block.annotations ?? []) {
-                if (ann.type === "place_citation") {
-                  const safeUrl = safeHttpUrl(ann.url);
-                  if (safeUrl && !placesByUrl.has(safeUrl)) {
-                    const snippets = Array.isArray(ann.review_snippets)
-                      ? ann.review_snippets
-                        .map((s: any) => (typeof s === "string" ? s : s?.text || ""))
-                        .filter(Boolean)
-                        .slice(0, 3)
-                      : [];
-                    placesByUrl.set(safeUrl, {
-                      uri: safeUrl,
-                      title: String(ann.name || "Healthcare Location").slice(0, 160),
-                      reviewSnippets: snippets,
-                    });
-                  }
-                } else if (ann.type === "url_citation") {
-                  const safeUrl = safeHttpUrl(ann.url);
-                  if (safeUrl && !placesByUrl.has(safeUrl)) {
-                    placesByUrl.set(safeUrl, {
-                      uri: safeUrl,
-                      title: String(ann.title || "Healthcare Location").slice(0, 160),
-                      reviewSnippets: [],
-                    });
-                  }
-                }
-              }
-            }
-          }
-        }
-      }
+      );
 
       return res.json({
-        text: interaction.output_text || "No information found.",
-        places: Array.from(placesByUrl.values()),
+        text: response.text || "No information found.",
+        places: extractNearbyPlacesFromResponse(response),
       });
     } catch (err: any) {
       return handleAiError(

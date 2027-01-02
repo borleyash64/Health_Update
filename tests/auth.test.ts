@@ -11,7 +11,7 @@ import {
   createRequireVerifiedUser,
   type AuthenticatedRequest,
 } from "../server/auth.ts";
-import { createApp } from "../server.ts";
+import { createApp, extractNearbyPlacesFromResponse } from "../server.ts";
 
 const PROJECT_ID = DEFAULT_FIREBASE_PROJECT_ID;
 const ISSUER = `https://securetoken.google.com/${PROJECT_ID}`;
@@ -790,5 +790,62 @@ describe("Server health and protected AI endpoints", () => {
         process.env.GEMINI_API_KEY = prevKey;
       }
     }
+  });
+
+  it("extractNearbyPlacesFromResponse parses Google Maps and web grounding chunks safely", () => {
+    const mockResponse = {
+      candidates: [
+        {
+          groundingMetadata: {
+            groundingChunks: [
+              {
+                maps: {
+                  title: "City Care Hospital",
+                  uri: "https://maps.google.com/?cid=123",
+                  placeAnswerSources: {
+                    reviewSnippets: [
+                      { title: "Fast emergency triage" },
+                      { review: "Clean rooms and helpful staff" },
+                    ],
+                  },
+                },
+              },
+              {
+                maps: {
+                  title: "Duplicate Hospital",
+                  uri: "https://maps.google.com/?cid=123",
+                },
+              },
+              {
+                maps: {
+                  title: "Unsafe Link Clinic",
+                  uri: "javascript:alert(1)",
+                },
+              },
+              {
+                web: {
+                  title: "Community Health Directory",
+                  uri: "https://example.org/clinic",
+                },
+              },
+            ],
+          },
+        },
+      ],
+    } as any;
+
+    const places = extractNearbyPlacesFromResponse(mockResponse);
+    assert.deepEqual(places, [
+      {
+        uri: "https://maps.google.com/?cid=123",
+        title: "City Care Hospital",
+        reviewSnippets: ["Fast emergency triage", "Clean rooms and helpful staff"],
+      },
+      {
+        uri: "https://example.org/clinic",
+        title: "Community Health Directory",
+        reviewSnippets: [],
+      },
+    ]);
   });
 });
