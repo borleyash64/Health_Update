@@ -1129,7 +1129,104 @@ Return a warm 2-sentence overview, 2-3 factual highlights grounded strictly in t
       }
     };
 
-    const [testA, testB] = await Promise.all([
+    const MODELS_PROBE_TIMEOUT_MS = 10_000;
+    const runModelsListProbe = async () => {
+      const startedAt = Date.now();
+      const controller = new AbortController();
+      let timedOut = false;
+      const timer = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, MODELS_PROBE_TIMEOUT_MS);
+
+      try {
+        const resp = await fetch("https://generativelanguage.googleapis.com/v1beta/models", {
+          method: "GET",
+          headers: {
+            "x-goog-api-key": apiKey,
+            Accept: "application/json",
+          },
+          signal: controller.signal,
+        });
+        const durationMs = Date.now() - startedAt;
+        const contentType = (resp.headers.get("content-type") || "").toLowerCase();
+        const isJson = contentType.includes("application/json");
+        const body = isJson ? ((await resp.json().catch(() => null)) as any) : null;
+
+        if (!resp.ok) {
+          const safeErr = sanitizeError(
+            body?.error?.message || `HTTP ${resp.status}`
+          );
+          console.error("[gemini-diag]", {
+            test: "raw.fetch.models",
+            responseReceived: true,
+            httpStatus: resp.status,
+            durationMs,
+          });
+          return {
+            test: "raw.fetch.models",
+            responseReceived: true,
+            httpStatus: resp.status,
+            durationMs,
+            modelCount: 0,
+            modelIds: [] as string[],
+            error: safeErr,
+          };
+        }
+
+        const modelsArray = Array.isArray(body?.models) ? body.models : [];
+        const modelIds: string[] = modelsArray
+          .map((m: any) => (typeof m?.name === "string" ? m.name : ""))
+          .filter(Boolean)
+          .slice(0, 100);
+
+        console.info("[gemini-diag]", {
+          test: "raw.fetch.models",
+          responseReceived: true,
+          httpStatus: resp.status,
+          durationMs,
+          modelCount: modelIds.length,
+        });
+        return {
+          test: "raw.fetch.models",
+          responseReceived: true,
+          httpStatus: resp.status,
+          durationMs,
+          modelCount: modelIds.length,
+          modelIds,
+          error: null as string | null,
+        };
+      } catch (err: unknown) {
+        const durationMs = Date.now() - startedAt;
+        const isAbort = timedOut || isAbortOrTimeoutError(err);
+        const httpStatus = isAbort ? 504 : extractSafeUpstreamStatus(err);
+        const safeErr = sanitizeError(
+          isAbort
+            ? `Timed out after ${MODELS_PROBE_TIMEOUT_MS}ms`
+            : (err as { message?: unknown })?.message || err
+        );
+        console.error("[gemini-diag]", {
+          test: "raw.fetch.models",
+          responseReceived: false,
+          httpStatus,
+          durationMs,
+        });
+        return {
+          test: "raw.fetch.models",
+          responseReceived: false,
+          httpStatus,
+          durationMs,
+          modelCount: 0,
+          modelIds: [] as string[],
+          error: safeErr,
+        };
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+
+    const [modelsProbe, testA, testB] = await Promise.all([
+      runModelsListProbe(),
       runSingleDiag("models.generateContent", async (signal) => {
         const response = await ai.models.generateContent({
           model: DIAG_MODEL,
@@ -1167,6 +1264,7 @@ Return a warm 2-sentence overview, 2-3 factual highlights grounded strictly in t
     return res.json({
       model: DIAG_MODEL,
       timeoutMs: DIAG_TIMEOUT_MS,
+      modelsProbe,
       tests: [testA, testB],
     });
   });
